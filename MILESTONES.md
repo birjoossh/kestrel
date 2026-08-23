@@ -11,7 +11,7 @@ Scope: the platform-agnostic parts of PRD §11.1 ("Core engine (Rust)") — labe
 
 | Task | Status | Commits |
 |---|---|---|
-| 1. Workspace scaffold + label namespace | pending | |
+| 1. Workspace scaffold + label namespace | done | 281a737..67988fa |
 | 2. `/` search grammar | pending | |
 | 3. Mode FSM | pending | |
 | 4. Confidence-gated inference | pending | |
