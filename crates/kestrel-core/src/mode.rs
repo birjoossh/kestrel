@@ -103,7 +103,9 @@ impl ModeMachine {
     }
 
     fn transition(&mut self, to: Mode) {
-        self.previous = self.current;
+        if to != self.current {
+            self.previous = self.current;
+        }
         self.current = to;
     }
 }
@@ -180,5 +182,36 @@ mod tests {
         m.dispatch(Event::PanicKey).unwrap(); // now Suspended
         let result = m.dispatch(Event::EnterHint);
         assert_eq!(result, Err(ModeError { from: Mode::Suspended, event: Event::EnterHint }));
+    }
+
+    #[test]
+    fn double_suspend_does_not_clobber_previous_mode() {
+        let mut m = ModeMachine::new();
+        m.dispatch(Event::EnterHint).unwrap(); // now Hint
+        assert_eq!(m.dispatch(Event::PerAppRuleSuspend), Ok(Mode::Suspended)); // previous = Hint
+        assert_eq!(m.dispatch(Event::PerAppRuleSuspend), Ok(Mode::Suspended)); // self-transition, previous unchanged
+        assert_eq!(m.dispatch(Event::PanicKey), Ok(Mode::Hint)); // restore previous
+    }
+
+    #[test]
+    fn text_to_visual_and_back() {
+        let mut m = ModeMachine::new();
+        assert_eq!(m.dispatch(Event::ExplicitTextMode), Ok(Mode::Text));
+        assert_eq!(m.dispatch(Event::EnterVisual), Ok(Mode::Visual));
+        assert_eq!(m.dispatch(Event::Escape), Ok(Mode::Text));
+    }
+
+    #[test]
+    fn command_escape_returns_to_ambient() {
+        let mut m = ModeMachine::new();
+        assert_eq!(m.dispatch(Event::EnterCommand), Ok(Mode::Command));
+        assert_eq!(m.dispatch(Event::Escape), Ok(Mode::Ambient));
+    }
+
+    #[test]
+    fn window_escape_returns_to_ambient() {
+        let mut m = ModeMachine::new();
+        assert_eq!(m.dispatch(Event::EnterWindow), Ok(Mode::Window));
+        assert_eq!(m.dispatch(Event::Escape), Ok(Mode::Ambient));
     }
 }
