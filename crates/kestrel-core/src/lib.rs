@@ -4,3 +4,4 @@ pub mod mode;
 pub mod confidence;
 pub mod replay;
 pub mod config;
+pub mod catalog;
