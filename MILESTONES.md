@@ -15,7 +15,7 @@ Scope: the platform-agnostic parts of PRD §11.1 ("Core engine (Rust)") — labe
 | 2. `/` search grammar | done | 60a11d9..bcaf974 |
 | 3. Mode FSM | done (1 fix round) | 82b1d31..a373544 |
 | 4. Confidence-gated inference | done | 91f2baf..6154d03 |
-| 5. Replay buffer | pending | |
+| 5. Replay buffer | done | b794828..14c0e0f |
 | 6. Layered config | pending | |
 | 7. App Catalog schema | pending | |
 | 8. Engine integration + demo | pending | |
