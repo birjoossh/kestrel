@@ -13,7 +13,7 @@ Scope: the platform-agnostic parts of PRD §11.1 ("Core engine (Rust)") — labe
 |---|---|---|
 | 1. Workspace scaffold + label namespace | done | 281a737..67988fa |
 | 2. `/` search grammar | done | 60a11d9..bcaf974 |
-| 3. Mode FSM | pending | |
+| 3. Mode FSM | done (1 fix round) | 82b1d31..a373544 |
 | 4. Confidence-gated inference | pending | |
 | 5. Replay buffer | pending | |
 | 6. Layered config | pending | |
