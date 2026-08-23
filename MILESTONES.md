@@ -18,8 +18,8 @@ Scope: the platform-agnostic parts of PRD §11.1 ("Core engine (Rust)") — labe
 | 5. Replay buffer | done | b794828..14c0e0f |
 | 6. Layered config | done | efd17c5..52fb08b |
 | 7. App Catalog schema | done | f714c06..da96e15 |
-| 8. Engine integration + demo | pending | |
-| Final whole-branch review | pending | |
+| 8. Engine integration + demo | done | fba10e9..71d9998 |
+| Final whole-branch review | in progress | |
 
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 
