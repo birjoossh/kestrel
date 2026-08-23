@@ -5,3 +5,4 @@ pub mod confidence;
 pub mod replay;
 pub mod config;
 pub mod catalog;
+pub mod engine;
