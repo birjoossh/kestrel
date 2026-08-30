@@ -143,7 +143,10 @@ fn spawn_hint_build() {
             .iter()
             .filter(|e| is_hintable(&e.role))
             .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-            .map(|e| Target { name: e.name.as_deref().map(clean_label), frame: e.frame })
+            .map(|e| Target {
+                name: e.name.as_deref().and_then(clean_label),
+                frame: e.frame,
+            })
             .collect();
 
         if targets.is_empty() {
@@ -185,15 +188,24 @@ fn reset_to_ambient() {
     }
 }
 
+/// How many labels to dump before telling the user to search instead. A full
+/// dump of 200 targets scrolls the useful part off screen.
+const MAX_LISTED: usize = 32;
+
 fn print_labels(controller: &Controller) {
-    for (i, label) in controller.labels().iter().enumerate() {
+    let labels = controller.labels();
+    let shown = labels.len().min(MAX_LISTED);
+    for (i, label) in labels.iter().take(shown).enumerate() {
         print!("  {:<22}", truncate(label, 20));
         if (i + 1).is_multiple_of(4) {
             println!();
         }
     }
-    if !controller.labels().len().is_multiple_of(4) {
+    if !shown.is_multiple_of(4) {
         println!();
+    }
+    if labels.len() > shown {
+        println!("  … and {} more — use / to search", labels.len() - shown);
     }
 }
 
@@ -205,15 +217,33 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-/// AX names are sometimes whole sentences of help text ("this button also has an
-/// action to zoom the window"). Collapse whitespace and keep the leading phrase,
-/// which is the part a user would actually type.
-fn clean_label(raw: &str) -> String {
+/// Longest label we will accept, in words. Beyond this an AX "name" is help
+/// prose, not a name.
+const MAX_LABEL_WORDS: usize = 6;
+
+/// Turn a raw AX name into something a user would type, or `None` if it is not
+/// a name at all.
+///
+/// AX descriptions are sometimes whole sentences ("this button also has an
+/// action to zoom the window"). Those are actively harmful as labels: they add
+/// dozens of incidental substrings, so `/wi` matched that sentence's "window"
+/// ahead of the actual Window menu and clicked the wrong control. Rejecting
+/// them lets the element fall back to a synthetic code, which is honest.
+fn clean_label(raw: &str) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    match collapsed.find(&[',', ';', ':'][..]) {
-        Some(i) if i >= 2 => collapsed[..i].to_string(),
-        _ => collapsed,
+
+    // Keep the part before a comma/semicolon/colon — "Extensions (⇧⌘X) - 3
+    // available" style names carry their identity up front.
+    let head = match collapsed.find([',', ';', ':']) {
+        Some(i) if i >= 2 => &collapsed[..i],
+        _ => &collapsed[..],
+    };
+    let head = head.trim();
+
+    if head.is_empty() || head.split_whitespace().count() > MAX_LABEL_WORDS {
+        return None;
     }
+    Some(head.to_string())
 }
 
 /// Roles worth putting a hint on. Deliberately narrower than the probe's
@@ -426,4 +456,46 @@ pub fn run() -> Result<(), String> {
 
     unsafe { CFRunLoopRun() };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_prose_is_rejected_as_a_label() {
+        // The string that made `/wi` click the zoom button instead of the
+        // Window menu: its incidental "window" outranked the real target.
+        assert_eq!(
+            clean_label("this button also has an action to zoom the window"),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_names_survive() {
+        assert_eq!(clean_label("Send").as_deref(), Some("Send"));
+        assert_eq!(clean_label("  Toggle   Panel  ").as_deref(), Some("Toggle Panel"));
+        assert_eq!(clean_label("Window").as_deref(), Some("Window"));
+    }
+
+    #[test]
+    fn identity_before_a_separator_is_kept() {
+        assert_eq!(
+            clean_label("Extensions (⇧⌘X) - 3 available, update them").as_deref(),
+            Some("Extensions (⇧⌘X) - 3 available")
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_are_rejected() {
+        assert_eq!(clean_label(""), None);
+        assert_eq!(clean_label("   "), None);
+    }
+
+    #[test]
+    fn truncate_keeps_short_strings_and_ellipsises_long_ones() {
+        assert_eq!(truncate("Send", 20), "Send");
+        assert_eq!(truncate("Toggle Secondary Side Bar", 10), "Toggle Se…");
+    }
 }

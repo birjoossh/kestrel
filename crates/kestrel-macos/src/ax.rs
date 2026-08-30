@@ -387,14 +387,16 @@ fn rects_intersect(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
         && ay + ah + VISIBLE_MARGIN > by
 }
 
-/// Frame of the app's focused window, used to prune off-screen subtrees in the
-/// visible pass.
-unsafe fn focused_window_frame(app: AXUIElementRef) -> Option<(f64, f64, f64, f64)> {
+/// The app's focused window element plus its frame. Walking from here instead
+/// of the application element keeps a multi-window app (two VS Code windows =
+/// every target listed twice) down to what the user is actually looking at.
+unsafe fn focused_window(app: AXUIElementRef) -> Option<(AxElem, (f64, f64, f64, f64))> {
     let win_val = copy_attr(app, "AXFocusedWindow")?;
-    let win = win_val.as_CFTypeRef() as AXUIElementRef;
-    let (x, y) = attr_pair(win, kAXPositionAttribute, kAXValueTypeCGPoint)?;
-    let (w, h) = attr_pair(win, kAXSizeAttribute, kAXValueTypeCGSize)?;
-    Some((x, y, w, h))
+    let win_ref = win_val.as_CFTypeRef() as AXUIElementRef;
+    let (x, y) = attr_pair(win_ref, kAXPositionAttribute, kAXValueTypeCGPoint)?;
+    let (w, h) = attr_pair(win_ref, kAXSizeAttribute, kAXValueTypeCGSize)?;
+    let owned = AxElem::from_borrowed(win_ref)?;
+    Some((owned, (x, y, w, h)))
 }
 
 /// Cap on how many children of a single node the visible pass will even look at
@@ -486,7 +488,13 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
-    let win = focused_window_frame(app.as_ref());
+    // Walk the focused window, not the whole application: an app with two
+    // windows open otherwise reports every target twice.
+    let focused = focused_window(app.as_ref());
+    let (root, win) = match &focused {
+        Some((el, frame)) => (el.as_ref(), Some(*frame)),
+        None => (app.as_ref(), None),
+    };
 
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_millis(VISIBLE_DEADLINE_MS);
@@ -494,7 +502,7 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     let mut max_depth = 0u32;
     let mut deferred = 0usize;
     let truncated = visit_visible(
-        app.as_ref(),
+        root,
         0,
         &mut elements,
         &mut max_depth,
