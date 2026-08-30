@@ -54,11 +54,17 @@ Impl language: Rust-only. AX + CoreFoundation via `accessibility-sys` 0.2 + `cor
 
 Exit: a human can hotkey-activate, see hints over a native app, type a label, and land a click — plus R1/R12 measurements captured for the M0 go/no-go.
 
-**Progress 2026-08-30:** tasks 1, 2, 5, 6, 7, 8 done on branch `kestrel-macos` (6 commits). Everything builds, clippy-clean, 57 core + 9 controller tests pass. `cargo run -p kestrel-macos probe` correctly hits the Accessibility permission gate on this machine and exits with instructions.
+**Progress 2026-08-30:** tasks 1, 2, 5, 6, 7, 8 done and merged to `main` (8 commits). Everything builds, clippy-clean, 57 core + 9 controller tests pass. Probe run on-device by the CEO — permission granted, `AXFocusedApplication`-missing bug found and fixed with a CoreGraphics window-list fallback, and `AXManualAccessibility` enable added.
 
-Remaining autonomous-buildable work is **task 3** (hotkey — needs a `CFRunLoop`) and **task 4** (overlay `NSWindow` — needs `objc2` and on-device visual QA). These are the highest on-device iteration cost and are the natural point to bring the human in.
+**First real R1/R12 data — VS Code (Electron), this machine:**
+- Without `AXManualAccessibility`: 539 elements, depth 8 — menu bar only (would have read as a false R1 pass; the new heuristic now flags it "WEAK").
+- With `AXManualAccessibility` (returns `success`): **2173 elements, depth 37.**
+- **R1: PASS** — the Electron content tree *is* reachable once the private attribute is set. The PRD's headline risk (§14 R1) survives, at least for VS Code.
+- **R12: PASS** — 98.5% name coverage over on-screen actionable elements (262/266). Name sources well spread (AXTitle 444 / AXDescription 407 / AXValue 350).
 
-**Recommended next human step:** run `cargo run -p kestrel-macos probe` with Accessibility granted, against VS Code / Slack / Chrome / Xcode / Terminal etc. (task 9). That produces the real R1/R12 numbers — the PRD §15 M0 go/no-go — without needing tasks 3–4 at all.
+Remaining autonomous-buildable work is **task 3** (hotkey — needs a `CFRunLoop`) and **task 4** (overlay `NSWindow` — needs `objc2` + visual QA).
+
+**Next human step:** probe the rest of the top-30 (Slack, Chrome, Xcode, Notes/Finder as native baselines, a JetBrains IDE, Terminal). Each: focus the app, `./target/debug/kestrel-macos probe`. Paste results back. Watch for `AXManualAccessibility: kAXErrorAttributeUnsupported` + an `R1 verdict: WEAK` — that's an app where the Electron unlock fails.
 
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 
