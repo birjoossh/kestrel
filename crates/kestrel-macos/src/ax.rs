@@ -102,11 +102,20 @@ const MAX_ELEMENTS: usize = 40_000;
 /// Per-message AX timeout. Keep tight — a slow app should degrade the walk, not
 /// stall it. The hard cap is the wall-clock deadline + the worker-thread guard.
 const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
-/// Soft budget checked between elements during the walk.
+/// Soft budget checked between elements during the full walk.
 const WALK_DEADLINE_SECS: u64 = 12;
 /// Hard cap: if the worker thread hasn't produced a result by this, the AX API
 /// is not returning and we abandon it (see `walk_frontmost`).
 pub const WALK_HARD_TIMEOUT_SECS: u64 = 20;
+
+/// Phase 1 (visible pass) caps — enough to hint what's on screen, fast enough
+/// that a newly-focused app is interactive almost immediately (PRD §11.7).
+const VISIBLE_DEPTH: u32 = 16;
+const VISIBLE_MAX_ELEMENTS: usize = 2500;
+const VISIBLE_DEADLINE_MS: u64 = 1500;
+/// Margin (px) added around the focused window when deciding if an element is
+/// "on screen" — catches elements that overhang the frame slightly.
+const VISIBLE_MARGIN: f64 = 4.0;
 
 /// RAII wrapper: exactly one `CFRelease` per held `AXUIElementRef`.
 struct AxElem(AXUIElementRef);
@@ -229,50 +238,6 @@ unsafe fn resolve_name(el: AXUIElementRef) -> (Option<String>, Option<&'static s
     (None, None)
 }
 
-unsafe fn visit(
-    el: AXUIElementRef,
-    depth: u32,
-    out: &mut Vec<AxElement>,
-    max_depth: &mut u32,
-    deadline: Instant,
-) -> bool {
-    if out.len() >= MAX_ELEMENTS || Instant::now() >= deadline {
-        return true; // truncated
-    }
-    if depth > *max_depth {
-        *max_depth = depth;
-    }
-
-    let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
-    let (name, name_source) = resolve_name(el);
-    let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
-    let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
-    let frame = match (pos, size) {
-        (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
-        _ => None,
-    };
-
-    out.push(AxElement {
-        role,
-        name,
-        name_source,
-        frame,
-        depth,
-    });
-
-    if depth >= MAX_DEPTH {
-        return true; // truncated
-    }
-
-    let mut truncated = false;
-    for child in children(el) {
-        if visit(child.as_ref(), depth + 1, out, max_depth, deadline) {
-            truncated = true;
-        }
-    }
-    truncated
-}
-
 /// Read an i32-valued entry from a CG window-info dictionary.
 unsafe fn dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     let k = CFString::new(key);
@@ -364,69 +329,269 @@ unsafe fn enable_manual_accessibility(app: AXUIElementRef) -> AXError {
     )
 }
 
-unsafe fn walk_frontmost_inner() -> Result<Walk, String> {
-    let app = frontmost_app()?;
+/// Run a walk body on a worker thread, abandoning it after `hard_timeout_secs`
+/// so a wedged cross-process AX call (which the per-message timeout does not
+/// always honour) cannot hang us. All AX objects live and die on that thread;
+/// only the plain-data `Walk` crosses back.
+fn run_walk_threaded<F>(hard_timeout_secs: u64, body: F) -> Result<Walk, String>
+where
+    F: FnOnce() -> Result<Walk, String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(body());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(hard_timeout_secs)) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "AX calls did not return within {hard_timeout_secs}s — the target app's \
+             accessibility server is not responding. This is itself an R1 data point: \
+             note the app and move on."
+        )),
+    }
+}
 
-    // Bound every individual AX message.
+// ---------------------------------------------------------------------------
+// Two-phase enumeration (PRD §11.7): a fast visible-only pass the user can act
+// on immediately, then a background thread that keeps deepening the index while
+// the same window stays frontmost.
+// ---------------------------------------------------------------------------
+
+fn rects_intersect(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    ax < bx + bw + VISIBLE_MARGIN
+        && ax + aw + VISIBLE_MARGIN > bx
+        && ay < by + bh + VISIBLE_MARGIN
+        && ay + ah + VISIBLE_MARGIN > by
+}
+
+/// Frame of the app's focused window, used to prune off-screen subtrees in the
+/// visible pass.
+unsafe fn focused_window_frame(app: AXUIElementRef) -> Option<(f64, f64, f64, f64)> {
+    let win_val = copy_attr(app, "AXFocusedWindow")?;
+    let win = win_val.as_CFTypeRef() as AXUIElementRef;
+    let (x, y) = attr_pair(win, kAXPositionAttribute, kAXValueTypeCGPoint)?;
+    let (w, h) = attr_pair(win, kAXSizeAttribute, kAXValueTypeCGSize)?;
+    Some((x, y, w, h))
+}
+
+/// Visible-pass recursion: record every element, but stop descending into
+/// subtrees that are off-screen or past the shallow depth cap. `deferred`
+/// counts the subtrees phase 2 still needs to explore.
+unsafe fn visit_visible(
+    el: AXUIElementRef,
+    depth: u32,
+    out: &mut Vec<AxElement>,
+    max_depth: &mut u32,
+    deadline: Instant,
+    win: Option<(f64, f64, f64, f64)>,
+    deferred: &mut usize,
+) -> bool {
+    if out.len() >= VISIBLE_MAX_ELEMENTS || Instant::now() >= deadline {
+        *deferred += 1;
+        return true;
+    }
+    if depth > *max_depth {
+        *max_depth = depth;
+    }
+
+    let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
+    let (name, name_source) = resolve_name(el);
+    let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
+    let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
+    let frame = match (pos, size) {
+        (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
+        _ => None,
+    };
+
+    out.push(AxElement { role, name, name_source, frame, depth });
+
+    // Off-screen subtree: keep the node, skip its children (phase 2's job).
+    if let (Some(f), Some(w)) = (frame, win) {
+        if !rects_intersect(f, w) {
+            *deferred += 1;
+            return false;
+        }
+    }
+    if depth >= VISIBLE_DEPTH {
+        *deferred += 1;
+        return false;
+    }
+
+    let mut truncated = false;
+    for child in children(el) {
+        if visit_visible(child.as_ref(), depth + 1, out, max_depth, deadline, win, deferred) {
+            truncated = true;
+        }
+    }
+    truncated
+}
+
+/// How many subtrees the visible pass chose not to descend into.
+pub static LAST_VISIBLE_DEFERRED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+unsafe fn walk_visible_inner() -> Result<Walk, String> {
+    let app = frontmost_app()?;
     AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
 
     let mut pid: i32 = 0;
     AXUIElementGetPid(app.as_ref(), &mut pid);
     let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
-
-    // Try to unlock the Electron content tree, then give it a beat to build.
     let manual_ax_result = enable_manual_accessibility(app.as_ref());
-    if manual_ax_result == kAXErrorSuccess {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let win = focused_window_frame(app.as_ref());
+
+    let start = Instant::now();
+    let deadline = start + std::time::Duration::from_millis(VISIBLE_DEADLINE_MS);
+    let mut elements = Vec::new();
+    let mut max_depth = 0u32;
+    let mut deferred = 0usize;
+    let truncated = visit_visible(
+        app.as_ref(),
+        0,
+        &mut elements,
+        &mut max_depth,
+        deadline,
+        win,
+        &mut deferred,
+    );
+    let elapsed_ms = start.elapsed().as_millis();
+    LAST_VISIBLE_DEFERRED.store(deferred, std::sync::atomic::Ordering::Relaxed);
+
+    if elements.len() <= 1 {
+        return Err(format!("focused app (pid {pid}) returned an empty visible tree"));
     }
+
+    Ok(Walk { pid, app_name, elements, max_depth, elapsed_ms, truncated, manual_ax_result })
+}
+
+/// Phase 1: the fast, on-screen-only pass. Bounded to a few seconds.
+pub fn walk_visible() -> Result<Walk, String> {
+    run_walk_threaded(6, || unsafe { walk_visible_inner() })
+}
+
+/// A message from the background deepening thread.
+pub enum DeepenMsg {
+    /// Running total of elements seen so far.
+    Progress(usize),
+    /// The full walk finished; carries the complete element set.
+    Done(Box<Walk>),
+    /// The user left the window; deepening stopped.
+    Cancelled,
+    Err(String),
+}
+
+/// Phase 2: keep walking `pid`'s full tree on a background thread, reporting
+/// progress. Stops early (sending `Cancelled`) as soon as `pid` is no longer the
+/// frontmost app — so we never spend effort indexing a window the user left.
+pub fn spawn_deepen(pid: i32) -> std::sync::mpsc::Receiver<DeepenMsg> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let still_focused = || unsafe { frontmost_owner_pid() == Some(pid) };
+        let result = unsafe {
+            deepen_inner(pid, &tx, &still_focused)
+        };
+        let _ = match result {
+            Ok(Some(walk)) => tx.send(DeepenMsg::Done(Box::new(walk))),
+            Ok(None) => tx.send(DeepenMsg::Cancelled),
+            Err(e) => tx.send(DeepenMsg::Err(e)),
+        };
+    });
+    rx
+}
+
+unsafe fn deepen_inner(
+    pid: i32,
+    tx: &std::sync::mpsc::Sender<DeepenMsg>,
+    still_focused: &dyn Fn() -> bool,
+) -> Result<Option<Walk>, String> {
+    let app = AxElem::from_create(AXUIElementCreateApplication(pid))
+        .ok_or("AXUIElementCreateApplication returned null")?;
+    AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
+    let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
+    let manual_ax_result = enable_manual_accessibility(app.as_ref());
 
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_secs(WALK_DEADLINE_SECS);
     let mut elements = Vec::new();
     let mut max_depth = 0u32;
-    let truncated = visit(app.as_ref(), 0, &mut elements, &mut max_depth, deadline);
-    let elapsed_ms = start.elapsed().as_millis();
-
-    if elements.len() <= 1 {
-        return Err(format!(
-            "focused app (pid {pid}) returned an empty tree — AX bridge is not \
-             serving this process (the R1 Electron failure mode)"
-        ));
+    let cancelled = visit_deepen(
+        app.as_ref(),
+        0,
+        &mut elements,
+        &mut max_depth,
+        deadline,
+        tx,
+        still_focused,
+        &mut 0usize,
+    );
+    if cancelled {
+        return Ok(None);
     }
-
-    Ok(Walk {
+    let elapsed_ms = start.elapsed().as_millis();
+    Ok(Some(Walk {
         pid,
         app_name,
         elements,
         max_depth,
         elapsed_ms,
-        truncated,
+        truncated: Instant::now() >= deadline,
         manual_ax_result,
-    })
+    }))
 }
 
-/// Walk the frontmost application's AX tree.
-///
-/// The walk runs on a worker thread so a wedged cross-process AX call (which the
-/// per-message timeout does not always honour) cannot hang the probe: after
-/// `WALK_HARD_TIMEOUT_SECS` we abandon the thread and return an error. All AX
-/// objects are created and dropped on that thread; only the plain-data `Walk`
-/// crosses back.
-pub fn walk_frontmost() -> Result<Walk, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = unsafe { walk_frontmost_inner() };
-        let _ = tx.send(result);
-    });
+/// Full-depth recursion for phase 2, checking focus every `FOCUS_CHECK_EVERY`
+/// elements and streaming progress. Returns `true` if it stopped because the
+/// user left the window.
+#[allow(clippy::too_many_arguments)]
+unsafe fn visit_deepen(
+    el: AXUIElementRef,
+    depth: u32,
+    out: &mut Vec<AxElement>,
+    max_depth: &mut u32,
+    deadline: Instant,
+    tx: &std::sync::mpsc::Sender<DeepenMsg>,
+    still_focused: &dyn Fn() -> bool,
+    since_check: &mut usize,
+) -> bool {
+    const FOCUS_CHECK_EVERY: usize = 250;
 
-    match rx.recv_timeout(std::time::Duration::from_secs(WALK_HARD_TIMEOUT_SECS)) {
-        Ok(result) => result,
-        Err(_) => Err(format!(
-            "AX calls did not return within {WALK_HARD_TIMEOUT_SECS}s — the target app's \
-             accessibility server is not responding. This is itself an R1 data point: \
-             note the app and move on."
-        )),
+    if out.len() >= MAX_ELEMENTS || Instant::now() >= deadline {
+        return false; // truncated, not cancelled
     }
+    *since_check += 1;
+    if *since_check >= FOCUS_CHECK_EVERY {
+        *since_check = 0;
+        let _ = tx.send(DeepenMsg::Progress(out.len()));
+        if !still_focused() {
+            return true;
+        }
+    }
+    if depth > *max_depth {
+        *max_depth = depth;
+    }
+
+    let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
+    let (name, name_source) = resolve_name(el);
+    let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
+    let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
+    let frame = match (pos, size) {
+        (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
+        _ => None,
+    };
+    out.push(AxElement { role, name, name_source, frame, depth });
+
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    for child in children(el) {
+        if visit_deepen(child.as_ref(), depth + 1, out, max_depth, deadline, tx, still_focused, since_check) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Human-readable form of an `AXError` from `enable_manual_accessibility`.

@@ -102,14 +102,60 @@ pub fn run(delay_secs: u64) {
 
     focus_countdown(delay_secs);
 
-    let walk = match ax::walk_frontmost() {
+    // Phase 1: fast, on-screen-only. This is what a real HINT activation would
+    // paint immediately on a newly-focused window.
+    let visible = match ax::walk_visible() {
         Ok(w) => w,
         Err(e) => {
             eprintln!("\nR1 verdict: FAIL — {e}");
             std::process::exit(1);
         }
     };
+    let pid = visible.pid;
+    let deferred = ax::LAST_VISIBLE_DEFERRED.load(std::sync::atomic::Ordering::Relaxed);
+    report(&visible, "PHASE 1 — visible pass (interact now)", false);
+    println!(
+        "\n  {deferred} subtree(s) deferred to the background deepening pass.\n"
+    );
 
+    if deferred == 0 && !visible.truncated {
+        println!("(nothing left to deepen — the visible pass covered the whole tree)");
+        return;
+    }
+
+    // Phase 2: keep indexing in the background; stop if the user leaves.
+    println!("--- background deepening (stops if you switch away from the window) ---");
+    let rx = ax::spawn_deepen(pid);
+    let wait = Duration::from_secs(ax::WALK_HARD_TIMEOUT_SECS + 2);
+    loop {
+        match rx.recv_timeout(wait) {
+            Ok(ax::DeepenMsg::Progress(n)) => {
+                print!("\r  indexed {n} elements…   ");
+                let _ = std::io::stdout().flush();
+            }
+            Ok(ax::DeepenMsg::Done(full)) => {
+                println!("\r  deepening done.               ");
+                report(&full, "PHASE 2 — full index", true);
+                return;
+            }
+            Ok(ax::DeepenMsg::Cancelled) => {
+                println!("\r  deepening stopped — you left the window. Phase-1 numbers stand.");
+                return;
+            }
+            Ok(ax::DeepenMsg::Err(e)) => {
+                println!("\r  deepening failed: {e}");
+                return;
+            }
+            Err(_) => {
+                println!("\r  deepening timed out — AX server too slow. Phase-1 numbers stand.");
+                return;
+            }
+        }
+    }
+}
+
+/// Print the full R1/R12 report for one `Walk`.
+fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
     let target = walk
         .app_name
         .clone()
@@ -122,7 +168,7 @@ pub fn run(delay_secs: u64) {
         (walk.elapsed_ms * 1000) as usize / all.len()
     };
 
-    println!("kestrel-macos probe — R1/R12 measurement\n");
+    println!("=== {phase} ===");
     println!("target:            {target}  (pid {})", walk.pid);
     println!(
         "walk:              {} elements, depth <= {}, {} ms ({} us/element){}",
@@ -131,7 +177,7 @@ pub fn run(delay_secs: u64) {
         walk.elapsed_ms,
         per_el_us,
         if walk.truncated {
-            "  *** HIT 12s CAP — tree is larger and/or the AX server is slow ***"
+            "  *** TRUNCATED at a safety cap — more elements exist ***"
         } else {
             ""
         }
@@ -273,11 +319,20 @@ pub fn run(delay_secs: u64) {
     } else {
         println!("R1 verdict: PASS — AX bridge returned a {}-element content tree.", all.len());
     }
+    let small_sample = !visible.is_empty() && visible.len() < 40;
     println!(
-        "R12 verdict: {} — name coverage {:.1}% over {} (PRD gate: >= 85%){}.",
+        "R12 verdict: {} — name coverage {:.1}% over {} ({} elem{}, PRD gate: >= 85%){}.",
         if coverage >= 85.0 { "PASS" } else { "BELOW GATE" },
         coverage,
         coverage_basis,
-        if menu_dominated { " [not meaningful until R1 passes]" } else { "" }
+        if visible.is_empty() { actionable.len() } else { visible.len() },
+        if small_sample { ", small — noisy" } else { "" },
+        if menu_dominated {
+            " [not meaningful until R1 passes]"
+        } else if small_sample {
+            " [phase 2 is authoritative]"
+        } else {
+            ""
+        }
     );
 }
