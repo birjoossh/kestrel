@@ -13,7 +13,7 @@
 use kestrel_core::engine::HintSession;
 use kestrel_core::label::ElementSources;
 use kestrel_core::mode::{Event as ModeEvent, Mode, ModeMachine};
-use kestrel_core::search::{Direction, SearchState};
+use kestrel_core::search::SearchState;
 
 /// A hintable on-screen element: its resolved name and where to click.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,7 +151,7 @@ impl Controller {
             InputMode::Label if key == '/' => {
                 self.input_mode = InputMode::Search;
                 self.buffer.clear();
-                self.search = Some(self.session.search("", 0, Direction::Forward));
+                self.search = Some(self.session.search_ranked(""));
                 Action::Redraw
             }
             InputMode::Label => {
@@ -191,8 +191,7 @@ impl Controller {
             InputMode::Search => {
                 self.count = None;
                 self.buffer.push(key);
-                self.search =
-                    Some(self.session.search(&self.buffer, 0, Direction::Forward));
+                self.search = Some(self.session.search_ranked(&self.buffer));
                 Action::Redraw
             }
         }
@@ -209,7 +208,7 @@ impl Controller {
         }
         if self.input_mode == InputMode::Search {
             self.search =
-                Some(self.session.search(&self.buffer, 0, Direction::Forward));
+                Some(self.session.search_ranked(&self.buffer));
         }
         Action::Redraw
     }
@@ -230,7 +229,7 @@ impl Controller {
     pub fn on_escape(&mut self) -> Action {
         if self.input_mode == InputMode::Search && !self.buffer.is_empty() {
             self.buffer.clear();
-            self.search = Some(self.session.search("", 0, Direction::Forward));
+            self.search = Some(self.session.search_ranked(""));
             return Action::Redraw;
         }
         if self.input_mode == InputMode::Search {
@@ -329,18 +328,28 @@ mod tests {
     }
 
     #[test]
+    fn search_ranks_prefix_matches_above_incidental_substrings() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        c.on_char('e');
+        // Targets are Send, Archive, Edit, Edit. Both "Edit"s start with 'e'
+        // (prefix); "Send" and "Archive" merely contain one (substring), so
+        // they rank below — the user typing `e` means the Edits.
+        assert_eq!(c.search_matches(), &[2, 3, 0, 1]);
+    }
+
+    #[test]
     fn count_prefix_before_n_jumps_multiple_matches() {
         let mut c = Controller::enter(targets());
         c.on_char('/');
         c.on_char('e');
-        // case-insensitive substring 'e': "Send", "Archive", "Edit", "Edit"
-        assert_eq!(c.search_matches(), &[0, 1, 2, 3]);
+        assert_eq!(c.search_matches(), &[2, 3, 0, 1]);
         c.on_char('2'); // count = 2
-        c.on_char('n'); // advance 2 from matches[0] -> matches[2]
+        c.on_char('n'); // advance 2: matches[0] -> matches[2], i.e. target 0
         let action = c.on_enter();
         assert_eq!(
             action,
-            Action::Activate { label: "Edit".into(), frame: Some((40.0, 0.0, 10.0, 10.0)) }
+            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
         );
     }
 

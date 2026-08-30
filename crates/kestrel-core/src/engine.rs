@@ -27,6 +27,12 @@ impl HintSession {
         self.index.search(query, origin, direction)
     }
 
+    /// Best-match-first search, for naming a target rather than walking to one.
+    /// See [`SearchIndex::search_ranked`].
+    pub fn search_ranked(&self, query: &str) -> SearchState {
+        self.index.search_ranked(query)
+    }
+
     pub fn advance(&self, state: &SearchState, count: usize) -> SearchState {
         self.index.advance(state, count)
     }
