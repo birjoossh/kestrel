@@ -204,9 +204,9 @@ unsafe fn attr_pair(el: AXUIElementRef, attr: &str, ty: u32) -> Option<(f64, f64
     }
 }
 
-/// Children as owned (retained) refs.
-unsafe fn children(el: AXUIElementRef) -> Vec<AxElem> {
-    let Some(v) = copy_attr(el, kAXChildrenAttribute) else {
+/// Elements of an array-valued attribute, as owned (retained) refs.
+unsafe fn child_refs(el: AXUIElementRef, attr: &str) -> Vec<AxElem> {
+    let Some(v) = copy_attr(el, attr) else {
         return Vec::new();
     };
     let Some(arr) = v.downcast::<CFArray<*const c_void>>() else {
@@ -220,6 +220,25 @@ unsafe fn children(el: AXUIElementRef) -> Vec<AxElem> {
         }
     }
     out
+}
+
+/// All children.
+unsafe fn children(el: AXUIElementRef) -> Vec<AxElem> {
+    child_refs(el, kAXChildrenAttribute)
+}
+
+/// Children for the *visible* pass: prefer a viewport subset if the element
+/// exposes one (`AXVisibleChildren` / `AXVisibleRows` — table and outline views
+/// publish these so assistive tech doesn't walk 10k virtualised rows). Returns
+/// `(refs, is_subset)`.
+unsafe fn visible_children(el: AXUIElementRef) -> (Vec<AxElem>, bool) {
+    for attr in ["AXVisibleRows", "AXVisibleChildren"] {
+        let c = child_refs(el, attr);
+        if !c.is_empty() {
+            return (c, true);
+        }
+    }
+    (child_refs(el, kAXChildrenAttribute), false)
 }
 
 unsafe fn resolve_name(el: AXUIElementRef) -> (Option<String>, Option<&'static str>) {
@@ -376,9 +395,14 @@ unsafe fn focused_window_frame(app: AXUIElementRef) -> Option<(f64, f64, f64, f6
     Some((x, y, w, h))
 }
 
-/// Visible-pass recursion: record every element, but stop descending into
-/// subtrees that are off-screen or past the shallow depth cap. `deferred`
-/// counts the subtrees phase 2 still needs to explore.
+/// Cap on how many children of a single node the visible pass will even look at
+/// when the node does not expose a viewport subset — a backstop against
+/// virtualised lists that report thousands of rows in tree order.
+const VISIBLE_CHILD_SCAN_CAP: usize = 400;
+
+/// Visible-pass recursion. Only records elements that are actually on screen
+/// (frame intersects the focused window); anything off-screen, past the depth
+/// cap, or beyond the per-node scan cap is counted in `deferred` for phase 2.
 unsafe fn visit_visible(
     el: AXUIElementRef,
     depth: u32,
@@ -392,12 +416,8 @@ unsafe fn visit_visible(
         *deferred += 1;
         return true;
     }
-    if depth > *max_depth {
-        *max_depth = depth;
-    }
 
     let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
-    let (name, name_source) = resolve_name(el);
     let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
     let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
     let frame = match (pos, size) {
@@ -405,22 +425,39 @@ unsafe fn visit_visible(
         _ => None,
     };
 
-    out.push(AxElement { role, name, name_source, frame, depth });
-
-    // Off-screen subtree: keep the node, skip its children (phase 2's job).
+    // Prune anything with a real rectangle that's outside the window — its whole
+    // subtree is off-screen. Elements with no geometry are kept (containers
+    // often report none) and pruned by depth instead.
     if let (Some(f), Some(w)) = (frame, win) {
         if !rects_intersect(f, w) {
             *deferred += 1;
             return false;
         }
     }
+
+    if depth > *max_depth {
+        *max_depth = depth;
+    }
+    let (name, name_source) = resolve_name(el);
+    out.push(AxElement { role, name, name_source, frame, depth });
+
     if depth >= VISIBLE_DEPTH {
         *deferred += 1;
         return false;
     }
 
+    let (kids, is_subset) = visible_children(el);
+    let scan = if is_subset {
+        kids.len()
+    } else {
+        kids.len().min(VISIBLE_CHILD_SCAN_CAP)
+    };
+    if kids.len() > scan {
+        *deferred += kids.len() - scan;
+    }
+
     let mut truncated = false;
-    for child in children(el) {
+    for child in kids.iter().take(scan) {
         if visit_visible(child.as_ref(), depth + 1, out, max_depth, deadline, win, deferred) {
             truncated = true;
         }
