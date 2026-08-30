@@ -44,6 +44,12 @@ pub struct ModeMachine {
     previous: Mode,
 }
 
+impl Default for ModeMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ModeMachine {
     pub fn new() -> Self {
         ModeMachine { current: Mode::Ambient, previous: Mode::Ambient }
@@ -82,7 +88,13 @@ impl ModeMachine {
             (Insert, Escape) => Some(Text),
             (Insert, FocusLost) => Some(Ambient),
 
-            (Visual, Escape) | (Visual, OperatorApplied) => Some(self.previous),
+            // Return to whatever normal mode preceded VISUAL. `previous` can be
+            // Suspended if a panic-key toggle happened while in VISUAL, and Esc
+            // must never drop the user into SUSPENDED, so fall back to Ambient.
+            (Visual, Escape) | (Visual, OperatorApplied) => Some(match self.previous {
+                Suspended => Ambient,
+                other => other,
+            }),
 
             (Ambient, EnterWindow) => Some(Window),
             (Window, Complete) | (Window, Escape) => Some(Ambient),
@@ -191,6 +203,17 @@ mod tests {
         assert_eq!(m.dispatch(Event::PerAppRuleSuspend), Ok(Mode::Suspended)); // previous = Hint
         assert_eq!(m.dispatch(Event::PerAppRuleSuspend), Ok(Mode::Suspended)); // self-transition, previous unchanged
         assert_eq!(m.dispatch(Event::PanicKey), Ok(Mode::Hint)); // restore previous
+    }
+
+    #[test]
+    fn escape_from_visual_never_lands_in_suspended_after_a_panic_toggle() {
+        let mut m = ModeMachine::new();
+        m.dispatch(Event::EnterHint).unwrap();
+        m.dispatch(Event::EnterVisual).unwrap(); // Visual, previous = Hint
+        m.dispatch(Event::PanicKey).unwrap(); // Suspended, previous = Visual
+        m.dispatch(Event::PanicKey).unwrap(); // back to Visual, previous = Suspended
+        // Esc must not restore `previous` verbatim here — that would be Suspended.
+        assert_eq!(m.dispatch(Event::Escape), Ok(Mode::Ambient));
     }
 
     #[test]
