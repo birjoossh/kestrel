@@ -75,8 +75,6 @@ pub struct Controller {
     input_mode: InputMode,
     buffer: String,
     search: Option<SearchState>,
-    /// Pending count prefix for `n` / `N` in search mode (vim-style).
-    count: Option<usize>,
 }
 
 impl Controller {
@@ -104,7 +102,6 @@ impl Controller {
             input_mode: InputMode::Label,
             buffer: String::new(),
             search: None,
-            count: None,
         }
     }
 
@@ -236,25 +233,11 @@ impl Controller {
                 }
                 Action::Redraw
             }
-            InputMode::Search if key.is_ascii_digit() && !(key == '0' && self.count.is_none()) => {
-                let d = key.to_digit(10).unwrap() as usize;
-                self.count = Some(self.count.unwrap_or(0) * 10 + d);
-                Action::Nothing
-            }
-            InputMode::Search if key == 'n' || key == 'N' => {
-                let step = self.count.take().unwrap_or(1);
-                if let Some(state) = self.search.take() {
-                    let next = if key == 'n' {
-                        self.session.advance(&state, step)
-                    } else {
-                        self.session.retreat(&state, step)
-                    };
-                    self.search = Some(next);
-                }
-                Action::Redraw
-            }
+            // Every printable character is query text. Nothing is reserved:
+            // `n`, `N` and digits are ordinary letters here, exactly as they
+            // are while typing `/...` in vim. Navigation is on Tab instead —
+            // see `on_tab`.
             InputMode::Search => {
-                self.count = None;
                 self.buffer.push(key);
                 self.search = Some(self.session.search_ranked(&self.buffer));
                 Action::Redraw
@@ -262,9 +245,28 @@ impl Controller {
         }
     }
 
+    /// Tab / Shift-Tab: step to the next / previous match while the query is
+    /// still being typed.
+    ///
+    /// Vim can reserve `n`/`N` for this because its search is committed with
+    /// Enter first, so the query is no longer live. Ours is incremental — the
+    /// query stays editable until you click — so reserving letters would make
+    /// them untypeable. Tab is not a text character, so it costs nothing.
+    pub fn on_tab(&mut self, backwards: bool) -> Action {
+        let Some(state) = self.search.take() else {
+            return Action::Nothing;
+        };
+        let next = if backwards {
+            self.session.retreat(&state, 1)
+        } else {
+            self.session.advance(&state, 1)
+        };
+        self.search = Some(next);
+        Action::Redraw
+    }
+
     /// Backspace.
     pub fn on_backspace(&mut self) -> Action {
-        self.count = None;
         if self.buffer.pop().is_none() && self.input_mode == InputMode::Search {
             // Backspacing out of an empty query returns to label entry.
             self.input_mode = InputMode::Label;
@@ -380,18 +382,60 @@ mod tests {
     }
 
     #[test]
-    fn n_advances_the_search_cursor_and_enter_commits_it() {
+    fn tab_advances_the_search_cursor_and_enter_commits_it() {
         let mut c = Controller::enter(targets());
         c.on_char('/');
         for ch in "edit".chars() {
             c.on_char(ch);
         }
-        assert_eq!(c.on_char('n'), Action::Redraw); // advance to second match
+        assert_eq!(c.on_tab(false), Action::Redraw); // advance to second match
         let action = c.on_enter();
         assert_eq!(
             action,
             Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
         );
+    }
+
+    #[test]
+    fn shift_tab_steps_backwards_with_wraparound() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        for ch in "edit".chars() {
+            c.on_char(ch);
+        }
+        // Two matches; stepping back from the first wraps to the last.
+        assert_eq!(c.on_tab(true), Action::Redraw);
+        let action = c.on_enter();
+        assert_eq!(
+            action,
+            Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+
+    #[test]
+    fn letters_reserved_by_vim_are_ordinary_query_text() {
+        // The bug this replaced: `n` was intercepted for navigation, so no
+        // query containing it could ever be typed.
+        let mut c = Controller::enter(vec![
+            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+            Target { name: Some("New Chat".into()), frame: Some((9.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+        ]);
+        c.on_char('/');
+        for ch in "new".chars() {
+            c.on_char(ch);
+        }
+        assert_eq!(c.status_line(), "/new  1/1  New Chat");
+    }
+
+    #[test]
+    fn digits_are_query_text_not_a_count_prefix() {
+        let mut c = Controller::enter(vec![
+            Target { name: Some("Tab 2".into()), frame: Some((0.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+            Target { name: Some("Other".into()), frame: Some((9.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+        ]);
+        c.on_char('/');
+        c.on_char('2');
+        assert_eq!(c.search_matches(), &[0]);
     }
 
     #[test]
@@ -438,13 +482,13 @@ mod tests {
     }
 
     #[test]
-    fn count_prefix_before_n_jumps_multiple_matches() {
+    fn repeated_tab_walks_the_whole_match_list() {
         let mut c = Controller::enter(targets());
         c.on_char('/');
         c.on_char('e');
         assert_eq!(c.search_matches(), &[2, 3, 0, 1]);
-        c.on_char('2'); // count = 2
-        c.on_char('n'); // advance 2: matches[0] -> matches[2], i.e. target 0
+        c.on_tab(false);
+        c.on_tab(false); // matches[0] -> matches[2], i.e. target 0
         let action = c.on_enter();
         assert_eq!(
             action,

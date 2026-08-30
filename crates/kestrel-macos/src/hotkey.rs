@@ -67,10 +67,12 @@ const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
+const FLAG_SHIFT: u64 = 0x0002_0000;
 const FLAG_ALT: u64 = 0x0008_0000;
 const FLAG_CMD: u64 = 0x0010_0000;
 const FLAG_CTRL: u64 = 0x0004_0000;
 
+const VK_TAB: i64 = 48;
 const VK_SPACE: i64 = 49;
 const VK_ESCAPE: i64 = 53;
 const VK_RETURN: i64 = 36;
@@ -130,6 +132,7 @@ struct Key {
     alt: bool,
     cmd: bool,
     ctrl: bool,
+    shift: bool,
 }
 
 impl Key {
@@ -178,6 +181,7 @@ extern "C" fn tap_callback(
         alt: flags & FLAG_ALT != 0,
         cmd: flags & FLAG_CMD != 0,
         ctrl: flags & FLAG_CTRL != 0,
+        shift: flags & FLAG_SHIFT != 0,
     };
 
     // Decide first, from one atomic read — never from state we might block on.
@@ -397,6 +401,7 @@ fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
         VK_ESCAPE => controller.on_escape(),
         VK_RETURN => controller.on_enter(),
         VK_DELETE => controller.on_backspace(),
+        VK_TAB => controller.on_tab(key.shift),
         _ => match key.ch {
             Some(c) => controller.on_char(c),
             None => Action::Nothing,
@@ -497,7 +502,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
     );
     paint(&controller);
     print_labels(&controller);
-    println!("  type a label · / search · Esc dismiss");
+    println!("  type a label · / search · Tab/⇧Tab next/prev · ⏎ click · Esc dismiss");
 
     // Replay anything typed while we were enumerating.
     for key in pending {
@@ -734,7 +739,7 @@ mod tests {
     }
 
     fn key(keycode: i64, ch: Option<char>, alt: bool) -> Key {
-        Key { keycode, ch, alt, cmd: false, ctrl: false }
+        Key { keycode, ch, alt, cmd: false, ctrl: false, shift: false }
     }
 
     #[test]
@@ -742,7 +747,8 @@ mod tests {
         assert!(key(VK_SPACE, Some(' '), true).is_activation());
         assert!(!key(VK_SPACE, Some(' '), false).is_activation());
         assert!(!key(VK_ESCAPE, None, true).is_activation());
-        let cmd_space = Key { keycode: VK_SPACE, ch: None, alt: true, cmd: true, ctrl: false };
+        let cmd_space =
+            Key { keycode: VK_SPACE, ch: None, alt: true, cmd: true, ctrl: false, shift: false };
         assert!(!cmd_space.is_activation(), "⌘⌥Space belongs to the app");
     }
 
