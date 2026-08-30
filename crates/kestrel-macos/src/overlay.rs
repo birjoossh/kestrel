@@ -33,9 +33,20 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 pub struct HintLabel {
     pub text: String,
     pub frame: (f64, f64, f64, f64),
-    /// Dim labels that no longer match the query, rather than removing them —
-    /// stable positions are easier to track than a list that reflows.
-    pub dimmed: bool,
+    pub style: Style,
+}
+
+/// How prominently to draw one hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    /// A normal candidate.
+    Normal,
+    /// Ruled out by the current query. Dimmed rather than removed, so the
+    /// positions the eye has already learned do not reflow.
+    Dimmed,
+    /// The match `Enter` would commit — drawn so the user can see where the
+    /// click is about to land.
+    Current,
 }
 
 /// Floating above normal windows but below the screen saver.
@@ -101,7 +112,7 @@ impl Overlay {
             let rect = ax_to_screen(label.frame, screen);
             // Anchor to the element's top-left corner, which is where the eye
             // goes, and let the badge size itself to the text.
-            let badge = make_badge(mtm, &label.text, label.dimmed);
+            let badge = make_badge(mtm, &label.text, label.style);
             badge.sizeToFit();
             let size = badge.frame().size;
             let origin = NSPoint::new(
@@ -126,7 +137,7 @@ impl Overlay {
     }
 }
 
-fn make_badge(mtm: MainThreadMarker, text: &str, dimmed: bool) -> Retained<NSTextField> {
+fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSTextField> {
     let ns_text = NSString::from_str(text);
     let field = NSTextField::labelWithString(&ns_text, mtm);
 
@@ -135,21 +146,18 @@ fn make_badge(mtm: MainThreadMarker, text: &str, dimmed: bool) -> Retained<NSTex
             13.0, 0.0,
         )));
         field.setDrawsBackground(true);
-        if dimmed {
-            field.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                0.15, 0.15, 0.18, 0.55,
-            )));
-            field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                0.65, 0.65, 0.70, 1.0,
-            )));
-        } else {
-            field.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                0.98, 0.80, 0.20, 0.95,
-            )));
-            field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                0.08, 0.07, 0.02, 1.0,
-            )));
-        }
+        let (bg, fg) = match style {
+            Style::Dimmed => ((0.15, 0.15, 0.18, 0.55), (0.65, 0.65, 0.70, 1.0)),
+            Style::Normal => ((0.98, 0.80, 0.20, 0.95), (0.08, 0.07, 0.02, 1.0)),
+            // High-contrast so the committed target is unmistakable.
+            Style::Current => ((0.15, 0.55, 0.98, 0.98), (1.0, 1.0, 1.0, 1.0)),
+        };
+        field.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            bg.0, bg.1, bg.2, bg.3,
+        )));
+        field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            fg.0, fg.1, fg.2, fg.3,
+        )));
         field.setBezeled(false);
         field.setEditable(false);
         field.setSelectable(false);

@@ -41,7 +41,7 @@ use core_foundation_sys::runloop::{
 use crate::ax::{self, Walk};
 use crate::controller::{Action, Controller, Target};
 use crate::dispatch;
-use crate::overlay::{self, HintLabel};
+use crate::overlay::{self, HintLabel, Style};
 use crate::permissions;
 
 // --- CoreGraphics event-tap FFI -------------------------------------------
@@ -293,15 +293,28 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
 }
 
 /// Push the controller's current hints to the on-screen overlay.
+///
+/// Only elements the user cannot already read get a badge. A button that says
+/// "Send" needs no label saying "Send" — painting one would cover the interface
+/// with what it already tells you (PRD §6.4). Self-labelling controls stay fully
+/// searchable; they are simply not drawn, except for the current match, which is
+/// highlighted so the user can see where the click will land.
 fn paint(controller: &Controller) {
     let labels: Vec<HintLabel> = controller
         .hints()
         .into_iter()
+        .filter(|h| h.needs_badge || h.is_current)
         .filter_map(|h| {
             h.frame.map(|f| HintLabel {
                 text: h.text.to_string(),
                 frame: f,
-                dimmed: !h.matching,
+                style: if h.is_current {
+                    Style::Current
+                } else if h.matching {
+                    Style::Normal
+                } else {
+                    Style::Dimmed
+                },
             })
         })
         .collect();
@@ -460,7 +473,11 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
         .iter()
         .filter(|e| is_hintable(&e.role))
         .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-        .map(|e| Target { name: e.name.as_deref().and_then(clean_label), frame: e.frame })
+        .map(|e| Target {
+            name: e.name.as_deref().and_then(clean_label),
+            frame: e.frame,
+            name_is_visible: name_is_rendered(e.name_source),
+        })
         .collect();
 
     if targets.is_empty() {
@@ -492,6 +509,20 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
 }
 
 // --- presentation ----------------------------------------------------------
+
+/// Does the app itself paint this name on screen?
+///
+/// `AXTitle` is the control's own visible label and `AXValue` is its displayed
+/// contents — the user can read both. `AXDescription` and `AXHelp` are
+/// accessibility metadata for controls that show only an icon, and an element
+/// with no name at all gets a synthetic code. Those three need a badge.
+///
+/// Imperfect: web and Electron apps sometimes route an invisible `aria-label`
+/// through `AXTitle`. That errs toward drawing fewer badges, which is the less
+/// intrusive way to be wrong.
+fn name_is_rendered(source: Option<&str>) -> bool {
+    matches!(source, Some("AXTitle") | Some("AXValue"))
+}
 
 /// Roles worth putting a hint on.
 ///

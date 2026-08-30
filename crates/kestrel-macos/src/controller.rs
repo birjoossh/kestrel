@@ -20,6 +20,11 @@ use kestrel_core::search::SearchState;
 pub struct Target {
     pub name: Option<String>,
     pub frame: Option<(f64, f64, f64, f64)>,
+    /// Whether the name is already painted on screen by the app itself — a
+    /// button that reads "Send" versus an icon-only button whose name exists
+    /// only in the accessibility tree. Drives whether the overlay needs to
+    /// draw a badge at all (PRD §6.4: the visible label *is* the label).
+    pub name_is_visible: bool,
 }
 
 /// One hint as the overlay should draw it.
@@ -29,6 +34,13 @@ pub struct Hint<'a> {
     pub frame: Option<(f64, f64, f64, f64)>,
     /// False once the query has ruled this target out; draw it dimmed.
     pub matching: bool,
+    /// The app does not show this name itself, so the overlay must. False for
+    /// controls the user can already read — painting those just covers up the
+    /// interface with what it already says.
+    pub needs_badge: bool,
+    /// The match `Enter` would commit right now. Worth drawing even when the
+    /// element is self-labelling, so the user can see where the click will land.
+    pub is_current: bool,
 }
 
 /// What the caller should do after feeding a keystroke.
@@ -114,6 +126,7 @@ impl Controller {
     /// reported rather than dropped so the caller can dim them in place —
     /// positions that stay put are easier to track than a list that reflows.
     pub fn hints(&self) -> Vec<Hint<'_>> {
+        let current = self.current_target();
         self.labels
             .iter()
             .enumerate()
@@ -121,8 +134,16 @@ impl Controller {
                 text: label.as_str(),
                 frame: self.targets.get(i).and_then(|t| t.frame),
                 matching: self.is_matching(i),
+                needs_badge: !self.targets.get(i).is_some_and(|t| t.name_is_visible),
+                is_current: current == Some(i),
             })
             .collect()
+    }
+
+    /// Index of the target `Enter` would commit, if any.
+    pub fn current_target(&self) -> Option<usize> {
+        let s = self.search.as_ref()?;
+        s.matches.get(s.current?).copied()
     }
 
     fn is_matching(&self, idx: usize) -> bool {
@@ -301,11 +322,13 @@ mod tests {
 
     fn targets() -> Vec<Target> {
         vec![
-            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 10.0, 10.0)) },
-            Target { name: Some("Archive".into()), frame: Some((20.0, 0.0, 10.0, 10.0)) },
-            Target { name: Some("Edit".into()), frame: Some((40.0, 0.0, 10.0, 10.0)) },
-            Target { name: Some("Edit".into()), frame: Some((60.0, 0.0, 10.0, 10.0)) },
-            Target { name: None, frame: Some((80.0, 0.0, 10.0, 10.0)) }, // synthetic code
+            // "Send" reads its own name on screen; "Archive" is icon-only, so
+            // its name lives only in the AX tree and the overlay must draw it.
+            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target { name: Some("Archive".into()), frame: Some((20.0, 0.0, 10.0, 10.0)), name_is_visible: false },
+            Target { name: Some("Edit".into()), frame: Some((40.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target { name: Some("Edit".into()), frame: Some((60.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target { name: None, frame: Some((80.0, 0.0, 10.0, 10.0)), name_is_visible: false }, // synthetic code
         ]
     }
 
@@ -369,6 +392,38 @@ mod tests {
             action,
             Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
         );
+    }
+
+    #[test]
+    fn only_elements_the_user_cannot_read_need_a_badge() {
+        let c = Controller::enter(targets());
+        let hints = c.hints();
+        // "Send" and both "Edit"s label themselves on screen; the icon-only
+        // "Archive" and the unnamed element do not.
+        assert!(!hints[0].needs_badge, "Send reads its own name");
+        assert!(hints[1].needs_badge, "Archive is icon-only");
+        assert!(!hints[2].needs_badge);
+        assert!(!hints[3].needs_badge);
+        assert!(hints[4].needs_badge, "unnamed element gets a synthetic code");
+    }
+
+    #[test]
+    fn the_committed_match_is_flagged_current() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        for ch in "arch".chars() {
+            c.on_char(ch);
+        }
+        let hints = c.hints();
+        assert!(hints[1].is_current, "Archive is the match Enter would commit");
+        assert_eq!(hints.iter().filter(|h| h.is_current).count(), 1);
+    }
+
+    #[test]
+    fn no_target_is_current_before_a_search_starts() {
+        let c = Controller::enter(targets());
+        assert_eq!(c.current_target(), None);
+        assert!(c.hints().iter().all(|h| !h.is_current));
     }
 
     #[test]
