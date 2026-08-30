@@ -1,0 +1,348 @@
+//! Task 5: the HINT-mode input loop, wired to `kestrel-core`.
+//!
+//! This is deliberately free of any macOS API: it takes an element list + a
+//! stream of keystrokes and produces `Action`s for the caller to carry out
+//! (repaint the overlay, post a click, tear down). That keeps the interesting
+//! logic unit-testable without a Mac — the AppKit run loop (task 3) and the
+//! overlay (task 4) just feed it and act on what it returns.
+//!
+//! Exercised by the unit tests below; the non-test call sites land with tasks
+//! 3–4, so the public surface is `dead_code`-allowed until then.
+#![allow(dead_code)]
+
+use kestrel_core::engine::HintSession;
+use kestrel_core::label::ElementSources;
+use kestrel_core::mode::{Event as ModeEvent, Mode, ModeMachine};
+use kestrel_core::search::{Direction, SearchState};
+
+/// A hintable on-screen element: its resolved name and where to click.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub name: Option<String>,
+    pub frame: Option<(f64, f64, f64, f64)>,
+}
+
+/// What the caller should do after feeding a keystroke.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Nothing changed.
+    Nothing,
+    /// Visible state changed (filter text, search position); repaint the overlay.
+    Redraw,
+    /// Commit to a target: move HINT → AMBIENT and click this frame (if known).
+    Activate {
+        label: String,
+        frame: Option<(f64, f64, f64, f64)>,
+    },
+    /// Leave HINT mode with no action (Esc on an empty buffer, or timeout).
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InputMode {
+    /// Typing a label directly.
+    Label,
+    /// After `/`: building a search query.
+    Search,
+}
+
+pub struct Controller {
+    fsm: ModeMachine,
+    session: HintSession,
+    labels: Vec<String>,
+    targets: Vec<Target>,
+    input_mode: InputMode,
+    buffer: String,
+    search: Option<SearchState>,
+    /// Pending count prefix for `n` / `N` in search mode (vim-style).
+    count: Option<usize>,
+}
+
+impl Controller {
+    /// Build a controller for the given targets and immediately enter HINT mode.
+    pub fn enter(targets: Vec<Target>) -> Self {
+        let sources: Vec<ElementSources> = targets
+            .iter()
+            .map(|t| ElementSources {
+                accessible_name: t.name.clone(),
+                visible_text: None,
+                ocr_text: None,
+            })
+            .collect();
+        let session = HintSession::build(sources);
+        let labels = session.labels.iter().map(|l| l.text.clone()).collect();
+
+        let mut fsm = ModeMachine::new();
+        let _ = fsm.dispatch(ModeEvent::EnterHint);
+
+        Controller {
+            fsm,
+            session,
+            labels,
+            targets,
+            input_mode: InputMode::Label,
+            buffer: String::new(),
+            search: None,
+            count: None,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.fsm.current()
+    }
+
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// Current search matches as indices into `targets`, for overlay highlighting.
+    pub fn search_matches(&self) -> &[usize] {
+        self.search.as_ref().map(|s| s.matches.as_slice()).unwrap_or(&[])
+    }
+
+    fn activate(&mut self, idx: usize) -> Action {
+        let _ = self.fsm.dispatch(ModeEvent::TargetActedOn);
+        Action::Activate {
+            label: self.labels.get(idx).cloned().unwrap_or_default(),
+            frame: self.targets.get(idx).and_then(|t| t.frame),
+        }
+    }
+
+    fn dismiss(&mut self) -> Action {
+        let _ = self.fsm.dispatch(ModeEvent::Escape);
+        Action::Dismiss
+    }
+
+    /// Feed one key. `key` is the character typed; use [`Controller::escape`],
+    /// [`Controller::enter`] etc. for named keys.
+    pub fn on_char(&mut self, key: char) -> Action {
+        match self.input_mode {
+            InputMode::Label if key == '/' => {
+                self.input_mode = InputMode::Search;
+                self.buffer.clear();
+                self.search = Some(self.session.search("", 0, Direction::Forward));
+                Action::Redraw
+            }
+            InputMode::Label => {
+                self.buffer.push(key);
+                // Exact label match commits immediately.
+                if let Some(idx) = self.labels.iter().position(|l| *l == self.buffer) {
+                    return self.activate(idx);
+                }
+                // Dead end — no label has this as a prefix. Drop the char.
+                let still_possible = self
+                    .labels
+                    .iter()
+                    .any(|l| l.starts_with(&self.buffer));
+                if !still_possible {
+                    self.buffer.pop();
+                    return Action::Nothing;
+                }
+                Action::Redraw
+            }
+            InputMode::Search if key.is_ascii_digit() && !(key == '0' && self.count.is_none()) => {
+                let d = key.to_digit(10).unwrap() as usize;
+                self.count = Some(self.count.unwrap_or(0) * 10 + d);
+                Action::Nothing
+            }
+            InputMode::Search if key == 'n' || key == 'N' => {
+                let step = self.count.take().unwrap_or(1);
+                if let Some(state) = self.search.take() {
+                    let next = if key == 'n' {
+                        self.session.advance(&state, step)
+                    } else {
+                        self.session.retreat(&state, step)
+                    };
+                    self.search = Some(next);
+                }
+                Action::Redraw
+            }
+            InputMode::Search => {
+                self.count = None;
+                self.buffer.push(key);
+                self.search =
+                    Some(self.session.search(&self.buffer, 0, Direction::Forward));
+                Action::Redraw
+            }
+        }
+    }
+
+    /// Backspace.
+    pub fn on_backspace(&mut self) -> Action {
+        self.count = None;
+        if self.buffer.pop().is_none() && self.input_mode == InputMode::Search {
+            // Backspacing out of an empty query returns to label entry.
+            self.input_mode = InputMode::Label;
+            self.search = None;
+            return Action::Redraw;
+        }
+        if self.input_mode == InputMode::Search {
+            self.search =
+                Some(self.session.search(&self.buffer, 0, Direction::Forward));
+        }
+        Action::Redraw
+    }
+
+    /// Return / Enter — commit the current search match, if any.
+    pub fn on_enter(&mut self) -> Action {
+        if let Some(state) = &self.search {
+            if let Some(pos) = state.current {
+                if let Some(&idx) = state.matches.get(pos) {
+                    return self.activate(idx);
+                }
+            }
+        }
+        Action::Nothing
+    }
+
+    /// Esc — clear the query first, then dismiss HINT mode.
+    pub fn on_escape(&mut self) -> Action {
+        if self.input_mode == InputMode::Search && !self.buffer.is_empty() {
+            self.buffer.clear();
+            self.search = Some(self.session.search("", 0, Direction::Forward));
+            return Action::Redraw;
+        }
+        if self.input_mode == InputMode::Search {
+            self.input_mode = InputMode::Label;
+            self.search = None;
+            return Action::Redraw;
+        }
+        if !self.buffer.is_empty() {
+            self.buffer.clear();
+            return Action::Redraw;
+        }
+        self.dismiss()
+    }
+
+    /// Activation timed out with no input.
+    pub fn on_timeout(&mut self) -> Action {
+        let _ = self.fsm.dispatch(ModeEvent::Timeout);
+        Action::Dismiss
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets() -> Vec<Target> {
+        vec![
+            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 10.0, 10.0)) },
+            Target { name: Some("Archive".into()), frame: Some((20.0, 0.0, 10.0, 10.0)) },
+            Target { name: Some("Edit".into()), frame: Some((40.0, 0.0, 10.0, 10.0)) },
+            Target { name: Some("Edit".into()), frame: Some((60.0, 0.0, 10.0, 10.0)) },
+            Target { name: None, frame: Some((80.0, 0.0, 10.0, 10.0)) }, // synthetic code
+        ]
+    }
+
+    #[test]
+    fn enters_hint_mode() {
+        let c = Controller::enter(targets());
+        assert_eq!(c.mode(), Mode::Hint);
+    }
+
+    #[test]
+    fn typing_an_exact_label_activates_that_target() {
+        let mut c = Controller::enter(targets());
+        assert_eq!(c.on_char('S'), Action::Redraw);
+        assert_eq!(c.on_char('e'), Action::Redraw);
+        assert_eq!(c.on_char('n'), Action::Redraw);
+        let action = c.on_char('d');
+        assert_eq!(
+            action,
+            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
+        );
+        assert_eq!(c.mode(), Mode::Ambient);
+    }
+
+    #[test]
+    fn dead_end_keystrokes_are_dropped() {
+        let mut c = Controller::enter(targets());
+        assert_eq!(c.on_char('S'), Action::Redraw);
+        assert_eq!(c.on_char('z'), Action::Nothing); // no label "Sz..."
+        // buffer is back to "S", so finishing "Send" still works
+        c.on_char('e');
+        c.on_char('n');
+        assert!(matches!(c.on_char('d'), Action::Activate { .. }));
+    }
+
+    #[test]
+    fn slash_search_then_enter_activates_current_match() {
+        let mut c = Controller::enter(targets());
+        assert_eq!(c.on_char('/'), Action::Redraw);
+        for ch in "edit".chars() {
+            c.on_char(ch);
+        }
+        // matches = targets 2 and 3; current = first = idx 2
+        assert_eq!(c.search_matches(), &[2, 3]);
+        let action = c.on_enter();
+        assert_eq!(
+            action,
+            Action::Activate { label: "Edit".into(), frame: Some((40.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+
+    #[test]
+    fn n_advances_the_search_cursor_and_enter_commits_it() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        for ch in "edit".chars() {
+            c.on_char(ch);
+        }
+        assert_eq!(c.on_char('n'), Action::Redraw); // advance to second match
+        let action = c.on_enter();
+        assert_eq!(
+            action,
+            Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+
+    #[test]
+    fn count_prefix_before_n_jumps_multiple_matches() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        c.on_char('e');
+        // case-insensitive substring 'e': "Send", "Archive", "Edit", "Edit"
+        assert_eq!(c.search_matches(), &[0, 1, 2, 3]);
+        c.on_char('2'); // count = 2
+        c.on_char('n'); // advance 2 from matches[0] -> matches[2]
+        let action = c.on_enter();
+        assert_eq!(
+            action,
+            Action::Activate { label: "Edit".into(), frame: Some((40.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+
+    #[test]
+    fn escape_clears_query_then_dismisses() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        c.on_char('e');
+        assert_eq!(c.on_escape(), Action::Redraw); // clears "e"
+        assert_eq!(c.on_escape(), Action::Redraw); // leaves search mode
+        assert_eq!(c.on_escape(), Action::Dismiss); // dismiss
+        assert_eq!(c.mode(), Mode::Ambient);
+    }
+
+    #[test]
+    fn timeout_dismisses() {
+        let mut c = Controller::enter(targets());
+        assert_eq!(c.on_timeout(), Action::Dismiss);
+        assert_eq!(c.mode(), Mode::Ambient);
+    }
+
+    #[test]
+    fn unnamed_element_gets_a_synthetic_code_that_activates() {
+        let mut c = Controller::enter(targets());
+        let code = c.labels()[4].clone();
+        assert!(!code.is_empty());
+        let mut action = Action::Nothing;
+        for ch in code.chars() {
+            action = c.on_char(ch);
+        }
+        assert_eq!(
+            action,
+            Action::Activate { label: code, frame: Some((80.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+}
