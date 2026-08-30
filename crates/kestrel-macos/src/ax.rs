@@ -12,16 +12,31 @@ use std::time::Instant;
 use accessibility_sys::{
     kAXChildrenAttribute, kAXDescriptionAttribute, kAXErrorSuccess, kAXFocusedApplicationAttribute,
     kAXHelpAttribute, kAXPositionAttribute, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
-    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXUIElementCopyAttributeValue,
-    AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef, AXUIElementSetMessagingTimeout,
-    AXValueGetTypeID, AXValueGetValue, AXValueRef,
+    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXError, AXUIElementCopyAttributeValue,
+    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef,
+    AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID, AXValueGetValue,
+    AXValueRef,
 };
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
+use core_foundation_sys::array::CFArrayRef;
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef};
+use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
+use core_foundation_sys::number::{kCFNumberSInt32Type, CFNumberGetValue, CFNumberRef};
 
 use kestrel_core::label::ElementSources;
+
+// CoreGraphics window-list: the deterministic way to learn which app is
+// frontmost, used when the system-wide element has no AXFocusedApplication.
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_NULL_WINDOW_ID: u32 = 0;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -71,7 +86,16 @@ pub struct Walk {
     pub elapsed_ms: u128,
     /// True if `AXChildren` traversal was cut off by the safety caps below.
     pub truncated: bool,
+    /// Result of trying to set `AXManualAccessibility` on the app element — the
+    /// technique for coaxing Electron/Chromium into building its content tree
+    /// (PRD §11.2). `kAXErrorSuccess`, `kAXErrorAttributeUnsupported` (the R1
+    /// failure signature), or another `AXError`.
+    pub manual_ax_result: AXError,
 }
+
+/// String value of the private attribute that asks a Chromium/Electron app to
+/// build its full accessibility tree.
+const AX_MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
 
 const MAX_DEPTH: u32 = 60;
 const MAX_ELEMENTS: usize = 40_000;
@@ -236,20 +260,89 @@ unsafe fn visit(el: AXUIElementRef, depth: u32, out: &mut Vec<AxElement>, max_de
     truncated
 }
 
+/// Read an i32-valued entry from a CG window-info dictionary.
+unsafe fn dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
+    let k = CFString::new(key);
+    let v = CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void);
+    if v.is_null() {
+        return None;
+    }
+    let mut out: i32 = 0;
+    if CFNumberGetValue(
+        v as CFNumberRef,
+        kCFNumberSInt32Type,
+        &mut out as *mut _ as *mut c_void,
+    ) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// PID of the frontmost normal (layer 0) on-screen window's owner, skipping our
+/// own process. Needs no Screen Recording permission (PID and layer are exempt).
+unsafe fn frontmost_owner_pid() -> Option<i32> {
+    let arr_ref = CGWindowListCopyWindowInfo(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+        K_CG_NULL_WINDOW_ID,
+    );
+    if arr_ref.is_null() {
+        return None;
+    }
+    let arr = CFArray::<*const c_void>::wrap_under_create_rule(arr_ref);
+    let me = std::process::id() as i32;
+    for item in arr.iter() {
+        let dict = *item as CFDictionaryRef;
+        if dict_i32(dict, "kCGWindowLayer").unwrap_or(1) != 0 {
+            continue; // menu bar, dock, overlays, …
+        }
+        match dict_i32(dict, "kCGWindowOwnerPID") {
+            Some(pid) if pid != me && pid > 0 => return Some(pid),
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// Get the frontmost application's AX element: try `AXFocusedApplication` on the
+/// system-wide element, then fall back to the CG window list.
+unsafe fn frontmost_app() -> Result<AxElem, String> {
+    let system_wide = AxElem::from_create(AXUIElementCreateSystemWide())
+        .ok_or("AXUIElementCreateSystemWide returned null")?;
+
+    if let Some(focused_val) = copy_attr(system_wide.as_ref(), kAXFocusedApplicationAttribute) {
+        if let Some(app) =
+            AxElem::from_borrowed(focused_val.as_CFTypeRef() as AXUIElementRef)
+        {
+            return Ok(app);
+        }
+    }
+
+    let pid = frontmost_owner_pid()
+        .ok_or("no AXFocusedApplication, and the CG window list has no frontmost window")?;
+    AxElem::from_create(AXUIElementCreateApplication(pid))
+        .ok_or_else(|| format!("AXUIElementCreateApplication({pid}) returned null"))
+}
+
+/// Ask a Chromium/Electron app to build its full AX tree. Returns the `AXError`
+/// so the caller can report `kAXErrorAttributeUnsupported` — the R1 failure
+/// signature for apps like VS Code.
+unsafe fn enable_manual_accessibility(app: AXUIElementRef) -> AXError {
+    let attr = CFString::new(AX_MANUAL_ACCESSIBILITY);
+    let yes = CFBoolean::true_value();
+    AXUIElementSetAttributeValue(
+        app,
+        attr.as_concrete_TypeRef(),
+        yes.as_CFTypeRef(),
+    )
+}
+
 /// Walk the frontmost application's AX tree. Returns `Err` with a human-readable
-/// reason if the system-wide element has no focused application, or the focused
-/// application exposes no tree at all (the R1 failure mode for AX-disabled
-/// Electron apps).
+/// reason if no frontmost app can be resolved, or the app exposes no tree at all
+/// (the R1 failure mode for AX-disabled Electron apps).
 pub fn walk_frontmost() -> Result<Walk, String> {
     unsafe {
-        let system_wide = AxElem::from_create(AXUIElementCreateSystemWide())
-            .ok_or("AXUIElementCreateSystemWide returned null")?;
-
-        let focused_val = copy_attr(system_wide.as_ref(), kAXFocusedApplicationAttribute)
-            .ok_or("no AXFocusedApplication on the system-wide element (nothing focused?)")?;
-        let app = AxElem::from_borrowed(focused_val.as_CFTypeRef() as AXUIElementRef)
-            .ok_or("AXFocusedApplication was null")?;
-        drop(focused_val);
+        let app = frontmost_app()?;
 
         // Don't hang on an unresponsive app.
         AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
@@ -257,6 +350,12 @@ pub fn walk_frontmost() -> Result<Walk, String> {
         let mut pid: i32 = 0;
         AXUIElementGetPid(app.as_ref(), &mut pid);
         let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
+
+        // Try to unlock the Electron content tree, then give it a beat to build.
+        let manual_ax_result = enable_manual_accessibility(app.as_ref());
+        if manual_ax_result == kAXErrorSuccess {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
 
         let start = Instant::now();
         let mut elements = Vec::new();
@@ -278,6 +377,20 @@ pub fn walk_frontmost() -> Result<Walk, String> {
             max_depth,
             elapsed_ms,
             truncated,
+            manual_ax_result,
         })
+    }
+}
+
+/// Human-readable form of an `AXError` from `enable_manual_accessibility`.
+pub fn ax_error_str(err: AXError) -> &'static str {
+    match err {
+        0 => "success",
+        -25205 => "kAXErrorAttributeUnsupported (Electron content tree unavailable)",
+        -25204 => "kAXErrorCannotComplete",
+        -25201 => "kAXErrorIllegalArgument",
+        -25202 => "kAXErrorInvalidUIElement",
+        -25211 => "kAXErrorAPIDisabled",
+        _ => "other AXError",
     }
 }

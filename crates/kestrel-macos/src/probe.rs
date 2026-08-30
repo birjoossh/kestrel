@@ -120,6 +120,10 @@ pub fn run(delay_secs: u64) {
         walk.elapsed_ms,
         if walk.truncated { " (TRUNCATED at safety cap)" } else { "" }
     );
+    println!(
+        "AXManualAccessibility: {}",
+        ax::ax_error_str(walk.manual_ax_result)
+    );
 
     let all: &[AxElement] = &walk.elements;
     let named_all = all.iter().filter(|e| e.name.is_some()).count();
@@ -139,17 +143,18 @@ pub fn run(delay_secs: u64) {
         pct(named_actionable, actionable.len())
     );
 
-    // A name with no on-screen rectangle can't carry a hint. This is the number
-    // that actually bounds HINT-mode coverage.
-    let hintable = actionable
+    // The population HINT mode actually targets: actionable AND on-screen right
+    // now (has a real rectangle). Closed menu items are actionable but have no
+    // frame until their menu opens, so they drop out here — as they should.
+    let visible: Vec<&&AxElement> = actionable
         .iter()
-        .filter(|e| e.name.is_some())
         .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-        .count();
+        .collect();
+    let named_visible = visible.iter().filter(|e| e.name.is_some()).count();
     println!(
-        "  named + has frame:   {hintable:>6} / {:<6}  {:.1}%  (hintable)",
-        actionable.len(),
-        pct(hintable, actionable.len())
+        "  on-screen actionable:{named_visible:>6} / {:<6}  {:.1}%  <- the HINT-mode number",
+        visible.len(),
+        pct(named_visible, visible.len())
     );
     let deepest_actionable = actionable.iter().map(|e| e.depth).max().unwrap_or(0);
     println!("  deepest actionable element at tree depth {deepest_actionable}");
@@ -196,11 +201,54 @@ pub fn run(delay_secs: u64) {
         synthetic
     );
 
-    let coverage = pct(named_actionable, actionable.len());
-    println!("\nR1 verdict: PASS — AX bridge returned a {}-element tree.", all.len());
+    // A tree that is almost entirely menu items, or is very shallow, means we
+    // got the (macOS-native) menu bar but not the app's content — the real R1
+    // failure for Electron apps, which looks like a "pass" on raw element count.
+    let menu_roles = all
+        .iter()
+        .filter(|e| matches!(e.role.as_str(), "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar"))
+        .count();
+    let menu_fraction = pct(menu_roles, all.len());
+    let menu_dominated = menu_fraction >= 70.0 || walk.max_depth < 5;
+
+    // Gate on the on-screen population; fall back to all-actionable if nothing
+    // had a frame (some apps don't report geometry).
+    let (coverage, coverage_basis) = if visible.is_empty() {
+        (pct(named_actionable, actionable.len()), "all actionable, no geometry reported")
+    } else {
+        (pct(named_visible, visible.len()), "on-screen actionable")
+    };
+
+    println!("\n--- verdicts ---");
+    if menu_dominated {
+        println!(
+            "R1 verdict: WEAK — {} elements but {:.0}% are menu chrome and depth is {}. \
+             Likely the menu bar only; the app's content tree is not exposed.",
+            all.len(),
+            menu_fraction,
+            walk.max_depth
+        );
+        if walk.manual_ax_result != 0 {
+            println!(
+                "            AXManualAccessibility was rejected ({}), which is the \
+                 known Electron/Chromium signature (PRD §14 R1).",
+                ax::ax_error_str(walk.manual_ax_result)
+            );
+        } else {
+            println!(
+                "            AXManualAccessibility was accepted — content may appear on a \
+                 re-run once the tree finishes building, or this app is simply frontmost \
+                 with only a menu (e.g. Finder on the desktop)."
+            );
+        }
+    } else {
+        println!("R1 verdict: PASS — AX bridge returned a {}-element content tree.", all.len());
+    }
     println!(
-        "R12 verdict: {} — actionable-name coverage {:.1}% (PRD gate: >= 85%).",
+        "R12 verdict: {} — name coverage {:.1}% over {} (PRD gate: >= 85%){}.",
         if coverage >= 85.0 { "PASS" } else { "BELOW GATE" },
-        coverage
+        coverage,
+        coverage_basis,
+        if menu_dominated { " [not meaningful until R1 passes]" } else { "" }
     );
 }
