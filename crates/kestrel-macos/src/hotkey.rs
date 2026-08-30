@@ -471,9 +471,12 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
 
 // --- presentation ----------------------------------------------------------
 
-/// Roles worth putting a hint on. Deliberately narrower than the probe's
-/// `ACTIONABLE_ROLES`: containers are navigable but hinting every table row is
-/// noise for a first pass.
+/// Roles worth putting a hint on.
+///
+/// Rows and cells are included: the visible pass has already pruned everything
+/// off-screen, so what survives is the handful of list items actually in view
+/// (a file in the Explorer, an extension in the list) — which the user clicks
+/// constantly. Excluding them left obvious on-screen targets un-hintable.
 fn is_hintable(role: &str) -> bool {
     matches!(
         role,
@@ -487,11 +490,18 @@ fn is_hintable(role: &str) -> bool {
             | "AXComboBox"
             | "AXMenuButton"
             | "AXTabButton"
+            | "AXTab"
             | "AXDisclosureTriangle"
             | "AXSegmentedControl"
             | "AXToolbarButton"
             | "AXSlider"
+            | "AXIncrementor"
+            | "AXStepper"
             | "AXMenuBarItem"
+            | "AXMenuItem"
+            | "AXRow"
+            | "AXCell"
+            | "AXOutlineRow"
     )
 }
 

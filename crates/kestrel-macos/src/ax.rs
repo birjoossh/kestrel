@@ -115,6 +115,10 @@ pub const WALK_HARD_TIMEOUT_SECS: u64 = 20;
 const VISIBLE_DEPTH: u32 = 32;
 const VISIBLE_MAX_ELEMENTS: usize = 2500;
 const VISIBLE_DEADLINE_MS: u64 = 1500;
+/// The menu bar is walked as a separate root, shallow: enough for the top-level
+/// items (File, Edit, …) plus the contents of an open menu, without descending
+/// into every closed menu's items.
+const MENUBAR_DEPTH: u32 = 4;
 /// Margin (px) added around the focused window when deciding if an element is
 /// "on screen" — catches elements that overhang the frame slightly.
 const VISIBLE_MARGIN: f64 = 4.0;
@@ -407,6 +411,7 @@ const VISIBLE_CHILD_SCAN_CAP: usize = 400;
 /// Visible-pass recursion. Only records elements that are actually on screen
 /// (frame intersects the focused window); anything off-screen, past the depth
 /// cap, or beyond the per-node scan cap is counted in `deferred` for phase 2.
+#[allow(clippy::too_many_arguments)]
 unsafe fn visit_visible(
     el: AXUIElementRef,
     depth: u32,
@@ -415,6 +420,7 @@ unsafe fn visit_visible(
     deadline: Instant,
     win: Option<(f64, f64, f64, f64)>,
     deferred: &mut usize,
+    depth_cap: u32,
 ) -> bool {
     if out.len() >= VISIBLE_MAX_ELEMENTS || Instant::now() >= deadline {
         *deferred += 1;
@@ -445,7 +451,7 @@ unsafe fn visit_visible(
     let (name, name_source) = resolve_name(el);
     out.push(AxElement { role, name, name_source, frame, depth });
 
-    if depth >= VISIBLE_DEPTH {
+    if depth >= depth_cap {
         *deferred += 1;
         return false;
     }
@@ -462,7 +468,16 @@ unsafe fn visit_visible(
 
     let mut truncated = false;
     for child in kids.iter().take(scan) {
-        if visit_visible(child.as_ref(), depth + 1, out, max_depth, deadline, win, deferred) {
+        if visit_visible(
+            child.as_ref(),
+            depth + 1,
+            out,
+            max_depth,
+            deadline,
+            win,
+            deferred,
+            depth_cap,
+        ) {
             truncated = true;
         }
     }
@@ -509,7 +524,30 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
         deadline,
         win,
         &mut deferred,
+        VISIBLE_DEPTH,
     );
+
+    // The menu bar hangs off the application, not the window, so rooting the
+    // walk at the focused window (to avoid double-listing multi-window apps)
+    // dropped File / Edit / Selection / View entirely. Walk it as a second
+    // root, shallow, and with no window-frame pruning — it sits outside every
+    // window's rectangle by definition.
+    if let Some(menubar_val) = copy_attr(app.as_ref(), "AXMenuBar") {
+        let menubar = menubar_val.as_CFTypeRef() as AXUIElementRef;
+        if !menubar.is_null() {
+            visit_visible(
+                menubar,
+                0,
+                &mut elements,
+                &mut max_depth,
+                deadline,
+                None,
+                &mut deferred,
+                MENUBAR_DEPTH,
+            );
+        }
+    }
+
     let elapsed_ms = start.elapsed().as_millis();
     LAST_VISIBLE_DEFERRED.store(deferred, std::sync::atomic::Ordering::Relaxed);
 
