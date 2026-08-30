@@ -42,7 +42,7 @@ Impl language: lean Rust-only via `objc2` / `core-foundation` / `accessibility-s
 
 | Task | Status | Notes |
 |---|---|---|
-| 1. Scaffold `crates/kestrel-macos` bin crate; add workspace member; depend on `kestrel-core` | todo — buildable now | `cargo build` must pass on macOS |
+| 1. Scaffold `crates/kestrel-macos` bin crate; add workspace member; depend on `kestrel-core` | done | builds/runs/clippy-clean on macOS; non-macOS build degrades to a stub `main` |
 | 2. AX enumeration — walk the frontmost app's element tree, emit `Vec<ElementSources>` + screen bounds per element | todo — buildable now | verification needs human (task 9) |
 | 3. Global activation hotkey (⌥Space) + panic key via `CGEventTap` / `RegisterEventHotKey` | todo — buildable now | tap install fails silently under Secure Input Mode — detect it |
 | 4. Hint overlay — borderless non-activating `NSWindow`, draw labels at element bounds via CoreGraphics | todo — buildable now | visual QA needs human |

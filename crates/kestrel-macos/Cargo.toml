@@ -1,0 +1,15 @@
+[package]
+name = "kestrel-macos"
+version = "0.1.0"
+edition = "2021"
+
+# macOS-only integration binary. Builds (and is a workspace member) only on
+# macOS; on other targets it degrades to a stub main so `cargo build` across the
+# workspace still succeeds elsewhere.
+
+[[bin]]
+name = "kestrel-macos"
+path = "src/main.rs"
+
+[dependencies]
+kestrel-core = { path = "../kestrel-core" }
