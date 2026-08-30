@@ -31,13 +31,36 @@ Final review outcome: no correctness blockers. Fixed one latent mode-FSM edge ca
 - **R-OBS-4:** no `rustfmt.toml` and no CI. The codebase is written in a deliberately compact style that `cargo fmt` would rewrite wholesale; lock the intended style in a `rustfmt.toml` and add a `fmt --check` + `clippy` + `test` CI gate.
 - **R-OBS-5:** `ReplayBuffer` has no capacity bound — only time-window eviction. Fine for a 2 s keystroke window in practice; add a hard cap if the window ever becomes configurable.
 
+## Milestone 1.5 — macOS integration bring-up (`crates/kestrel-macos`) — NEXT
+
+Plan: `docs/superpowers/plans/` (to be written)
+Scope: the smallest real macOS app that closes the loop — global hotkey → enumerate the frontmost app's UI via the AX API → hint overlay → typed label / `/` search routed through `kestrel-core` → synthetic click. This is the vehicle for the PRD §15 M0 spikes (R1 Electron probe, R12 name coverage) and the foundation for the M1 alpha.
+
+**Ruling R-SCOPE-2 (amends R-SCOPE-1):** *writing* the macOS integration code is in scope for autonomous work. *Running and verifying* it is not — it requires a human to grant Accessibility + Input Monitoring TCC permissions and to exercise it against real installed apps. Tasks below are split accordingly.
+
+Impl language: lean Rust-only via `objc2` / `core-foundation` / `accessibility-sys` to keep one source of truth; a thin Swift helper is the fallback if AX ergonomics force it. Decide in the plan.
+
+| Task | Status | Notes |
+|---|---|---|
+| 1. Scaffold `crates/kestrel-macos` bin crate; add workspace member; depend on `kestrel-core` | todo — buildable now | `cargo build` must pass on macOS |
+| 2. AX enumeration — walk the frontmost app's element tree, emit `Vec<ElementSources>` + screen bounds per element | todo — buildable now | verification needs human (task 9) |
+| 3. Global activation hotkey (⌥Space) + panic key via `CGEventTap` / `RegisterEventHotKey` | todo — buildable now | tap install fails silently under Secure Input Mode — detect it |
+| 4. Hint overlay — borderless non-activating `NSWindow`, draw labels at element bounds via CoreGraphics | todo — buildable now | visual QA needs human |
+| 5. Input loop — typed label / `/` query routed through `kestrel-core` `HintSession` + `ModeMachine` | todo — buildable now | pure wiring; unit-testable |
+| 6. Action dispatch — synthetic click via `CGEventPost` at the chosen element's point | todo — buildable now | verification needs human |
+| 7. Permission bootstrap + Secure Input Mode detection + clear "not granted / suspended" messaging (PRD §11.2, §11.6) | todo — buildable now | |
+| 8. R1/R12 instrumentation — `--probe` mode dumping per-app element count and accessible-name coverage % to stdout | todo — buildable now | produces the M0 numbers once a human runs it |
+| 9. **Human bring-up:** `cargo run -p kestrel-macos`, grant Accessibility + Input Monitoring, run `--probe` against the top-30 dev apps, report failures | blocked — requires human + real apps | gate: R12 name coverage ≥85%; R1 = does VS Code/Slack return a tree at all |
+
+Exit: a human can hotkey-activate, see hints over a native app, type a label, and land a click — plus R1/R12 measurements captured for the M0 go/no-go.
+
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 
 Real enumeration-latency measurement, Electron accessibility probe (R1), name-coverage measurement across top-30 developer apps (R12), OCR/VDI parity test against real Citrix sessions (R11). All require real devices, real installed apps, and in R1's case a human granting macOS Accessibility/Input Monitoring TCC permissions. Not attempted.
 
 ## Milestone 2 — macOS alpha (PRD §15 M1) — BLOCKED (requires hardware/human)
 
-Layer 1 AX integration, pre-warmed index, overlay rendering, browser extension, TOML config wired to real keybindings, 20 internal users. Requires a Mac with Accessibility/Input Monitoring permissions granted by a human, real app testing, and user recruitment. Not attempted.
+Builds on Milestone 1.5. Layer 1 AX integration hardened, pre-warmed index, sparse reveal, content/chrome filter, action keys, coordinate fallback, browser extension, TOML config wired to real keybindings, 20 internal users. Requires a Mac with Accessibility/Input Monitoring permissions granted by a human, real app testing, and user recruitment. Not attempted.
 
 ## Milestone 3 — macOS coverage (PRD §15 M2) — BLOCKED (requires hardware/human)
 
@@ -53,4 +76,4 @@ Security whitepaper, MDM deployment, policy controls, VDI guest agent, first pil
 
 ---
 
-*Last updated: 2026-08-30 — Milestone 1 complete, final whole-branch review done.*
+*Last updated: 2026-08-30 — Milestone 1 complete; Milestone 1.5 (`kestrel-macos` bring-up) added as NEXT, with ruling R-SCOPE-2 splitting code-writing (in scope) from device verification (human-gated).*
