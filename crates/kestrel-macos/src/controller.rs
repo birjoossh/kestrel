@@ -176,13 +176,18 @@ impl Controller {
     }
 
     /// What the on-screen panel shows: the query so far and where it points.
-    /// `None` while nothing has been typed — there is nothing to say yet, and a
-    /// panel showing an empty query is just clutter.
+    ///
+    /// `None` only in label entry with nothing typed — there is genuinely
+    /// nothing to say. The bare `/` prompt *does* show, even with an empty
+    /// query: `/` puts the user in a different mode, and a mode you cannot see
+    /// is a mode you cannot tell you have left. Hiding it made pressing `/` and
+    /// pressing backspace to undo it look identical — as though the `/` were
+    /// stuck and undeletable.
     pub fn status(&self) -> Option<Status<'_>> {
-        if self.buffer.is_empty() {
+        let searching = self.input_mode == InputMode::Search;
+        if self.buffer.is_empty() && !searching {
             return None;
         }
-        let searching = self.input_mode == InputMode::Search;
         let (position, total, target) = match &self.search {
             Some(s) => (
                 s.current.map(|c| c + 1).unwrap_or(0),
@@ -496,14 +501,31 @@ mod tests {
     #[test]
     fn the_panel_stays_hidden_until_something_is_typed() {
         let c = Controller::enter(targets());
-        assert_eq!(c.status(), None, "an empty query has nothing to say");
+        assert_eq!(c.status(), None, "label entry with nothing typed says nothing");
+    }
+
+    #[test]
+    fn backspacing_the_slash_prompt_visibly_leaves_search() {
+        // Reported as "if the first character is / you cannot delete it": the
+        // state machine was already correct, but entering and leaving search
+        // both showed nothing, so neither keystroke looked like it worked.
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        assert!(c.status().is_some_and(|s| s.searching), "the / prompt shows");
+        c.on_backspace();
+        assert_eq!(c.status(), None, "backspace out of search is visible too");
+        // And label entry works again straight away.
+        c.on_char('S');
+        assert!(c.status().is_some_and(|s| !s.searching && s.query == "S"));
     }
 
     #[test]
     fn the_panel_reports_the_query_and_where_it_points() {
         let mut c = Controller::enter(targets());
         c.on_char('/');
-        assert_eq!(c.status(), None, "the bare / prompt is still empty");
+        let prompt = c.status().expect("the bare / prompt is visible");
+        assert!(prompt.searching);
+        assert_eq!(prompt.query, "");
         for ch in "edit".chars() {
             c.on_char(ch);
         }

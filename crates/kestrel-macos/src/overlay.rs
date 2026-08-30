@@ -248,6 +248,11 @@ fn make_panel(mtm: MainThreadMarker, screen: NSRect, status: &Status) -> Retaine
     panel.addSubview(&query_field);
 
     // Right, laid out from the edge inwards: target name, then the count.
+    // With nothing typed yet there is no count to give — a bare "0⁄0" would be
+    // noise next to an empty prompt.
+    if status.query.is_empty() {
+        return panel;
+    }
     let mut right = PANEL_W - PANEL_PAD;
 
     if let Some(target) = &status.target {
