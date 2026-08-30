@@ -23,10 +23,10 @@ use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont, NSScreen,
-    NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::CALayer;
 
 /// One label to paint: what it says, and the on-screen rectangle of the element
 /// it belongs to (AX coordinates, top-left origin).
@@ -53,32 +53,31 @@ pub enum Style {
 /// Floating above normal windows but below the screen saver.
 const OVERLAY_WINDOW_LEVEL: isize = 25;
 
-// --- palette -------------------------------------------------------------
+// --- appearance ----------------------------------------------------------
 //
-// Taken from the bird: slate back, rufous wing, cream breast. One accent only,
-// spent on the two things that change as you type (the mode sigil and the match
-// count); everything else stays quiet. sRGB, 0-1.
+// Everything here is drawn from AppKit's semantic colours and system materials
+// rather than a palette of our own. That is what makes it look like part of the
+// system: it follows the user's light/dark setting, their chosen accent colour,
+// and their contrast settings, without us tracking any of it. An overlay that
+// sits on top of every other app is exactly the wrong place to assert a brand.
 
-/// Panel ground.
-const SLATE: (f64, f64, f64) = (0.110, 0.126, 0.161);
-/// The single accent.
-const RUFOUS: (f64, f64, f64) = (0.761, 0.341, 0.122);
-/// Query text.
-const CREAM: (f64, f64, f64) = (0.929, 0.902, 0.855);
-/// Secondary text — the target name.
-const MUTED: (f64, f64, f64) = (0.478, 0.510, 0.565);
+/// Hint badges. Small, quiet, and sized to the text — a chip, not a button.
+const BADGE_FONT_SIZE: f64 = 11.0;
+const BADGE_PAD_X: f64 = 5.0;
+const BADGE_PAD_Y: f64 = 2.0;
+const BADGE_RADIUS: f64 = 4.0;
+/// Ruled out by the query: kept in place, faded well back.
+const BADGE_DIMMED_ALPHA: f64 = 0.32;
 
-/// Panel geometry. Wide enough that a long query never reflows the layout, and
-/// lifted off the bottom edge so it reads as deliberate rather than clipped.
-const PANEL_W: f64 = 620.0;
-const PANEL_H: f64 = 56.0;
+/// Status panel. Standard HUD geometry: generous corner radius, comfortable
+/// padding, and enough width that a long query never reflows the row.
+const PANEL_W: f64 = 560.0;
+const PANEL_H: f64 = 52.0;
 const PANEL_BOTTOM_INSET: f64 = 96.0;
-const PANEL_PAD: f64 = 20.0;
-const PANEL_RADIUS: f64 = 10.0;
-
-thread_local! {
-    static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
-}
+const PANEL_PAD: f64 = 18.0;
+const PANEL_RADIUS: f64 = 12.0;
+const PANEL_QUERY_SIZE: f64 = 18.0;
+const PANEL_META_SIZE: f64 = 12.0;
 
 /// The status panel's contents. `None` hides it entirely — an empty query has
 /// nothing to say, and a panel showing nothing is just clutter.
@@ -92,12 +91,19 @@ pub struct Status {
     pub target: Option<String>,
 }
 
+thread_local! {
+    static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+}
+
 struct Overlay {
     window: Retained<NSWindow>,
 }
 
-fn srgb(c: (f64, f64, f64), alpha: f64) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(c.0, c.1, c.2, alpha)
+/// A view whose layer we can round and fill.
+fn layered_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+    let v = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    v.setWantsLayer(true);
+    v
 }
 
 /// Total bounds of the primary screen, in AppKit coordinates.
@@ -153,7 +159,6 @@ impl Overlay {
             // Anchor to the element's top-left corner, which is where the eye
             // goes, and let the badge size itself to the text.
             let badge = make_badge(mtm, &label.text, label.style);
-            badge.sizeToFit();
             let size = badge.frame().size;
             let origin = NSPoint::new(
                 rect.origin.x,
@@ -181,118 +186,137 @@ impl Overlay {
     }
 }
 
-fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSTextField> {
-    let ns_text = NSString::from_str(text);
-    let field = NSTextField::labelWithString(&ns_text, mtm);
+/// One hint badge: a small chip sized to its text.
+///
+/// Uses the window background and label colours rather than a colour of our
+/// own, so a badge reads as system chrome in both light and dark mode. Only the
+/// committed match departs from that, taking the user's own accent colour —
+/// which is the convention for "this is the selected thing" everywhere else on
+/// the system.
+fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSView> {
+    let field = label(
+        mtm,
+        text,
+        mono(BADGE_FONT_SIZE, 0.23),
+        match style {
+            Style::Current => NSColor::alternateSelectedControlTextColor(),
+            _ => NSColor::labelColor(),
+        },
+    );
+    field.sizeToFit();
+    let text_size = field.frame().size;
 
-    {
-        field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-            13.0, 0.0,
-        )));
-        field.setDrawsBackground(true);
-        let (bg, fg) = match style {
-            Style::Dimmed => ((0.15, 0.15, 0.18, 0.55), (0.65, 0.65, 0.70, 1.0)),
-            Style::Normal => ((0.98, 0.80, 0.20, 0.95), (0.08, 0.07, 0.02, 1.0)),
-            // High-contrast so the committed target is unmistakable.
-            Style::Current => ((0.15, 0.55, 0.98, 0.98), (1.0, 1.0, 1.0, 1.0)),
-        };
-        field.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            bg.0, bg.1, bg.2, bg.3,
-        )));
-        field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            fg.0, fg.1, fg.2, fg.3,
-        )));
-        field.setBezeled(false);
-        field.setEditable(false);
-        field.setSelectable(false);
+    let chip = layered_view(
+        mtm,
+        NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(
+                text_size.width + BADGE_PAD_X * 2.0,
+                text_size.height + BADGE_PAD_Y * 2.0,
+            ),
+        ),
+    );
+    field.setFrameOrigin(NSPoint::new(BADGE_PAD_X, BADGE_PAD_Y));
+    chip.addSubview(&field);
+
+    if let Some(layer) = chip.layer() {
+        layer.setCornerRadius(BADGE_RADIUS);
+        layer.setMasksToBounds(true);
+        {
+            match style {
+                Style::Current => {
+                    layer.setBackgroundColor(Some(&NSColor::controlAccentColor().CGColor()));
+                }
+                _ => {
+                    layer.setBackgroundColor(Some(
+                        &NSColor::windowBackgroundColor()
+                            .colorWithAlphaComponent(0.94)
+                            .CGColor(),
+                    ));
+                    // A hairline in the system separator colour lifts the chip
+                    // off busy content without drawing a box around it.
+                    layer.setBorderWidth(1.0);
+                    layer.setBorderColor(Some(&NSColor::separatorColor().CGColor()));
+                }
+            }
+        }
     }
-    field
+
+    if style == Style::Dimmed {
+        chip.setAlphaValue(BADGE_DIMMED_ALPHA);
+    }
+    chip
 }
 
 /// The status panel: one row, read at a glance.
 ///
-/// Anchored bottom-centre, where a vim user's eye already goes for `/`. Laid
-/// out as sigil · query on the left, count · target on the right, so the part
-/// that changes fastest (what you are typing) sits where reading starts and the
-/// slower-changing target does not shift under it.
+/// Anchored bottom-centre, where a vim user's eye already goes for `/`. Built
+/// on the HUD material AppKit uses for its own floating overlays, so it picks
+/// up the system blur, vibrancy and appearance for free.
 fn make_panel(mtm: MainThreadMarker, screen: NSRect, status: &Status) -> Retained<NSView> {
     let x = screen.origin.x + (screen.size.width - PANEL_W) / 2.0;
     let y = screen.origin.y + PANEL_BOTTOM_INSET;
-    let panel = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(x, y), NSSize::new(PANEL_W, PANEL_H)),
-    );
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(PANEL_W, PANEL_H));
 
+    let panel = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    panel.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    panel.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    panel.setState(NSVisualEffectState::Active);
     panel.setWantsLayer(true);
     if let Some(layer) = panel.layer() {
-        style_panel_layer(&layer);
+        layer.setCornerRadius(PANEL_RADIUS);
+        layer.setMasksToBounds(true);
     }
 
-    // Left: the mode sigil, then the query.
+    let centred = |h: f64| (PANEL_H - h) / 2.0;
+
+    // Left: mode sigil, then the query. The sigil takes the accent colour —
+    // it is the one thing that says which mode you are in.
     let sigil = if status.searching { "/" } else { "›" };
-    let sigil_field = label(mtm, sigil, mono_bold(22.0), RUFOUS);
+    let sigil_field = label(mtm, sigil, mono(PANEL_QUERY_SIZE, 0.3), NSColor::controlAccentColor());
     sigil_field.sizeToFit();
     let sigil_w = sigil_field.frame().size.width;
-    sigil_field.setFrameOrigin(NSPoint::new(
-        PANEL_PAD,
-        (PANEL_H - sigil_field.frame().size.height) / 2.0,
-    ));
+    sigil_field.setFrameOrigin(NSPoint::new(PANEL_PAD, centred(sigil_field.frame().size.height)));
     panel.addSubview(&sigil_field);
 
-    let query_field = label(mtm, &status.query, mono(22.0), CREAM);
+    let query_field = label(mtm, &status.query, mono(PANEL_QUERY_SIZE, 0.0), NSColor::labelColor());
     query_field.sizeToFit();
     query_field.setFrameOrigin(NSPoint::new(
-        PANEL_PAD + sigil_w + 12.0,
-        (PANEL_H - query_field.frame().size.height) / 2.0,
+        PANEL_PAD + sigil_w + 10.0,
+        centred(query_field.frame().size.height),
     ));
     panel.addSubview(&query_field);
 
-    // Right, laid out from the edge inwards: target name, then the count.
-    // With nothing typed yet there is no count to give — a bare "0⁄0" would be
+    // With nothing typed yet there is no count to give — a bare "0/0" would be
     // noise next to an empty prompt.
     if status.query.is_empty() {
-        return panel;
+        return Retained::into_super(panel);
     }
+
+    // Right, laid out from the edge inwards: target name, then the count.
     let mut right = PANEL_W - PANEL_PAD;
 
     if let Some(target) = &status.target {
-        let t = label(mtm, &truncate(target, 28), sans(13.0), MUTED);
+        let t = label(mtm, &truncate(target, 30), sans(PANEL_META_SIZE), NSColor::secondaryLabelColor());
         t.sizeToFit();
-        let w = t.frame().size.width;
-        right -= w;
-        t.setFrameOrigin(NSPoint::new(right, (PANEL_H - t.frame().size.height) / 2.0));
+        right -= t.frame().size.width;
+        t.setFrameOrigin(NSPoint::new(right, centred(t.frame().size.height)));
         panel.addSubview(&t);
-        right -= 14.0;
+        right -= 12.0;
     }
 
-    // A real fraction slash, so the count reads as one glyph-group rather than
-    // three characters competing with the query.
-    let count = format!("{}\u{2044}{}", status.position, status.total);
-    let c = label(mtm, &count, mono(13.0), RUFOUS);
+    let count = format!("{}/{}", status.position, status.total);
+    let c = label(mtm, &count, mono(PANEL_META_SIZE, 0.0), NSColor::tertiaryLabelColor());
     c.sizeToFit();
     right -= c.frame().size.width;
-    c.setFrameOrigin(NSPoint::new(right, (PANEL_H - c.frame().size.height) / 2.0));
+    c.setFrameOrigin(NSPoint::new(right, centred(c.frame().size.height)));
     panel.addSubview(&c);
 
-    panel
+    Retained::into_super(panel)
 }
 
-fn style_panel_layer(layer: &CALayer) {
-    layer.setCornerRadius(PANEL_RADIUS);
-    layer.setMasksToBounds(true);
-    layer.setBackgroundColor(Some(&srgb(SLATE, 0.96).CGColor()));
-    // A hairline of the accent, not a full border: enough to seat the panel
-    // against a bright window behind it without framing it like a dialog.
-    layer.setBorderWidth(1.0);
-    layer.setBorderColor(Some(&srgb(RUFOUS, 0.35).CGColor()));
-}
-
-fn mono(size: f64) -> Retained<NSFont> {
-    NSFont::monospacedSystemFontOfSize_weight(size, 0.0)
-}
-
-fn mono_bold(size: f64) -> Retained<NSFont> {
-    NSFont::monospacedSystemFontOfSize_weight(size, 0.4)
+fn mono(size: f64, weight: f64) -> Retained<NSFont> {
+    NSFont::monospacedSystemFontOfSize_weight(size, weight)
 }
 
 fn sans(size: f64) -> Retained<NSFont> {
@@ -304,11 +328,11 @@ fn label(
     mtm: MainThreadMarker,
     text: &str,
     font: Retained<NSFont>,
-    color: (f64, f64, f64),
+    color: Retained<NSColor>,
 ) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     field.setFont(Some(&font));
-    field.setTextColor(Some(&srgb(color, 1.0)));
+    field.setTextColor(Some(&color));
     field.setDrawsBackground(false);
     field.setBezeled(false);
     field.setEditable(false);
