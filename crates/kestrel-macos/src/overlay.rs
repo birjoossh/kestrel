@@ -40,13 +40,10 @@ pub struct HintLabel {
 /// How prominently to draw one hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
-    /// A normal candidate.
+    /// A candidate. Quiet system chrome.
     Normal,
-    /// Ruled out by the current query. Dimmed rather than removed, so the
-    /// positions the eye has already learned do not reflow.
-    Dimmed,
-    /// The match `Enter` would commit — drawn so the user can see where the
-    /// click is about to land.
+    /// The match `Enter` would commit — the user's accent colour, so it is
+    /// obvious where the click will land.
     Current,
 }
 
@@ -61,13 +58,21 @@ const OVERLAY_WINDOW_LEVEL: isize = 25;
 // and their contrast settings, without us tracking any of it. An overlay that
 // sits on top of every other app is exactly the wrong place to assert a brand.
 
-/// Hint badges. Small, quiet, and sized to the text — a chip, not a button.
-const BADGE_FONT_SIZE: f64 = 11.0;
-const BADGE_PAD_X: f64 = 5.0;
-const BADGE_PAD_Y: f64 = 2.0;
-const BADGE_RADIUS: f64 = 4.0;
-/// Ruled out by the query: kept in place, faded well back.
-const BADGE_DIMMED_ALPHA: f64 = 0.32;
+/// Hint badges. These sit on top of the user's actual work, so the default is
+/// to take as little of it as possible: small type, tight padding, no border,
+/// and enough translucency that what is underneath still reads.
+const BADGE_FONT_SIZE: f64 = 10.0;
+const BADGE_PAD_X: f64 = 4.0;
+const BADGE_PAD_Y: f64 = 1.0;
+const BADGE_RADIUS: f64 = 3.0;
+const BADGE_ALPHA: f64 = 0.86;
+/// A badge is an address to type, not a description. Past this the name is
+/// covering more of the interface than it is worth.
+const BADGE_MAX_CHARS: usize = 14;
+/// Nudge the chip up and left so it clips the element's corner rather than
+/// sitting over its middle.
+const BADGE_OFFSET_X: f64 = -2.0;
+const BADGE_OFFSET_Y: f64 = 2.0;
 
 /// Status panel. Standard HUD geometry: generous corner radius, comfortable
 /// padding, and enough width that a long query never reflows the row.
@@ -161,10 +166,10 @@ impl Overlay {
             let badge = make_badge(mtm, &label.text, label.style);
             let size = badge.frame().size;
             let origin = NSPoint::new(
-                rect.origin.x,
+                rect.origin.x + BADGE_OFFSET_X,
                 // rect.origin.y is the element's bottom edge in AppKit space;
                 // put the badge at its top edge.
-                rect.origin.y + rect.size.height - size.height,
+                rect.origin.y + rect.size.height - size.height + BADGE_OFFSET_Y,
             );
             badge.setFrameOrigin(origin);
             content.addSubview(&badge);
@@ -196,11 +201,11 @@ impl Overlay {
 fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSView> {
     let field = label(
         mtm,
-        text,
+        &truncate(text, BADGE_MAX_CHARS),
         mono(BADGE_FONT_SIZE, 0.23),
         match style {
             Style::Current => NSColor::alternateSelectedControlTextColor(),
-            _ => NSColor::labelColor(),
+            Style::Normal => NSColor::labelColor(),
         },
     );
     field.sizeToFit();
@@ -227,24 +232,20 @@ fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSVie
                 Style::Current => {
                     layer.setBackgroundColor(Some(&NSColor::controlAccentColor().CGColor()));
                 }
-                _ => {
+                Style::Normal => {
+                    // No border: a hairline around forty chips reads as forty
+                    // boxes drawn over the interface. The fill alone is enough
+                    // separation at this size.
                     layer.setBackgroundColor(Some(
                         &NSColor::windowBackgroundColor()
-                            .colorWithAlphaComponent(0.94)
+                            .colorWithAlphaComponent(BADGE_ALPHA)
                             .CGColor(),
                     ));
-                    // A hairline in the system separator colour lifts the chip
-                    // off busy content without drawing a box around it.
-                    layer.setBorderWidth(1.0);
-                    layer.setBorderColor(Some(&NSColor::separatorColor().CGColor()));
                 }
             }
         }
     }
 
-    if style == Style::Dimmed {
-        chip.setAlphaValue(BADGE_DIMMED_ALPHA);
-    }
     chip
 }
 

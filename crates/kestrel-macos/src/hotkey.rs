@@ -304,21 +304,21 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
 /// searchable; they are simply not drawn, except for the current match, which is
 /// highlighted so the user can see where the click will land.
 fn paint(controller: &Controller) {
+    // Once a query is narrowing things down, ruled-out badges are removed
+    // rather than dimmed. Dimming kept their positions stable, which helps the
+    // eye — but forty faded chips still cover the interface, and the whole
+    // point of typing is to be looking at fewer things.
+    let filtering = controller.status().is_some_and(|s| !s.query.is_empty());
     let labels: Vec<HintLabel> = controller
         .hints()
         .into_iter()
         .filter(|h| h.needs_badge || h.is_current)
+        .filter(|h| h.matching || h.is_current || !filtering)
         .filter_map(|h| {
             h.frame.map(|f| HintLabel {
                 text: h.text.to_string(),
                 frame: f,
-                style: if h.is_current {
-                    Style::Current
-                } else if h.matching {
-                    Style::Normal
-                } else {
-                    Style::Dimmed
-                },
+                style: if h.is_current { Style::Current } else { Style::Normal },
             })
         })
         .collect();
