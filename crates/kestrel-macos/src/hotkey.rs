@@ -67,6 +67,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventKeyboardGetUnicodeString(
@@ -272,6 +273,13 @@ fn is_hintable(role: &str) -> bool {
 
 /// Carry out what the controller decided. Returns true if the hint session is
 /// over.
+/// Carry out what the controller decided. Returns true if the hint session is
+/// over.
+///
+/// Anything with side effects is moved off the tap callback: posting three
+/// synthetic events synchronously inside it overran the OS's callback budget,
+/// which got the tap disabled — the "first action worked, second was never
+/// received" failure.
 fn apply(action: Action) -> bool {
     match action {
         Action::Nothing | Action::Redraw => false,
@@ -280,19 +288,40 @@ fn apply(action: Action) -> bool {
             true
         }
         Action::Activate { label, frame } => {
-            match frame {
+            std::thread::spawn(move || match frame {
                 Some(f) => {
                     if let Err(e) = dispatch::click_frame(f) {
                         eprintln!("\n  click failed: {e}");
                     } else {
-                        println!("\n  -> clicked \"{label}\"");
+                        println!("\n  -> clicked \"{label}\"  (⌥Space for more)");
                     }
                 }
                 None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
-            }
+            });
             true
         }
     }
+}
+
+/// Keep the tap alive.
+///
+/// macOS disables an event tap whose callback overruns, and (depending on the
+/// cause) we are not always handed a `TapDisabled` event to react to. Without
+/// this the tap goes permanently deaf after one slow callback and the app just
+/// stops responding to ⌥Space. Polling `CGEventTapIsEnabled` is the standard
+/// remedy.
+fn spawn_tap_watchdog(tap_addr: usize) {
+    std::thread::spawn(move || {
+        let tap = tap_addr as CFMachPortRef;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let enabled = unsafe { CGEventTapIsEnabled(tap) };
+            if !enabled {
+                unsafe { CGEventTapEnable(tap, true) };
+                eprintln!("kestrel: event tap had been disabled by the OS — re-armed.");
+            }
+        }
+    });
 }
 
 extern "C" fn tap_callback(
@@ -378,6 +407,14 @@ extern "C" fn tap_callback(
                 return event;
             }
 
+            // ⌥Space again: re-enumerate rather than typing a space.
+            if alt && keycode == VK_SPACE {
+                state.phase = Phase::Arming;
+                drop(guard);
+                spawn_hint_build();
+                return std::ptr::null_mut();
+            }
+
             let action = match keycode {
                 VK_ESCAPE => controller.on_escape(),
                 VK_RETURN => controller.on_enter(),
@@ -447,6 +484,8 @@ pub fn run() -> Result<(), String> {
         CGEventTapEnable(tap, true);
         CFRelease(source as CFTypeRef);
     }
+
+    spawn_tap_watchdog(tap as usize);
 
     println!("kestrel-macos — listening.");
     println!("  ⌥Space  activate hints on the focused window");
