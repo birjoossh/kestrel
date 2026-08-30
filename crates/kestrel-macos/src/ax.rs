@@ -99,7 +99,14 @@ const AX_MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
 
 const MAX_DEPTH: u32 = 60;
 const MAX_ELEMENTS: usize = 40_000;
-const MESSAGING_TIMEOUT_SECS: f32 = 2.0;
+/// Per-message AX timeout. Keep tight — a slow app should degrade the walk, not
+/// stall it. The hard cap is the wall-clock deadline + the worker-thread guard.
+const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
+/// Soft budget checked between elements during the walk.
+const WALK_DEADLINE_SECS: u64 = 12;
+/// Hard cap: if the worker thread hasn't produced a result by this, the AX API
+/// is not returning and we abandon it (see `walk_frontmost`).
+pub const WALK_HARD_TIMEOUT_SECS: u64 = 20;
 
 /// RAII wrapper: exactly one `CFRelease` per held `AXUIElementRef`.
 struct AxElem(AXUIElementRef);
@@ -222,8 +229,14 @@ unsafe fn resolve_name(el: AXUIElementRef) -> (Option<String>, Option<&'static s
     (None, None)
 }
 
-unsafe fn visit(el: AXUIElementRef, depth: u32, out: &mut Vec<AxElement>, max_depth: &mut u32) -> bool {
-    if out.len() >= MAX_ELEMENTS {
+unsafe fn visit(
+    el: AXUIElementRef,
+    depth: u32,
+    out: &mut Vec<AxElement>,
+    max_depth: &mut u32,
+    deadline: Instant,
+) -> bool {
+    if out.len() >= MAX_ELEMENTS || Instant::now() >= deadline {
         return true; // truncated
     }
     if depth > *max_depth {
@@ -253,7 +266,7 @@ unsafe fn visit(el: AXUIElementRef, depth: u32, out: &mut Vec<AxElement>, max_de
 
     let mut truncated = false;
     for child in children(el) {
-        if visit(child.as_ref(), depth + 1, out, max_depth) {
+        if visit(child.as_ref(), depth + 1, out, max_depth, deadline) {
             truncated = true;
         }
     }
@@ -351,48 +364,68 @@ unsafe fn enable_manual_accessibility(app: AXUIElementRef) -> AXError {
     )
 }
 
-/// Walk the frontmost application's AX tree. Returns `Err` with a human-readable
-/// reason if no frontmost app can be resolved, or the app exposes no tree at all
-/// (the R1 failure mode for AX-disabled Electron apps).
+unsafe fn walk_frontmost_inner() -> Result<Walk, String> {
+    let app = frontmost_app()?;
+
+    // Bound every individual AX message.
+    AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
+
+    let mut pid: i32 = 0;
+    AXUIElementGetPid(app.as_ref(), &mut pid);
+    let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
+
+    // Try to unlock the Electron content tree, then give it a beat to build.
+    let manual_ax_result = enable_manual_accessibility(app.as_ref());
+    if manual_ax_result == kAXErrorSuccess {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    let start = Instant::now();
+    let deadline = start + std::time::Duration::from_secs(WALK_DEADLINE_SECS);
+    let mut elements = Vec::new();
+    let mut max_depth = 0u32;
+    let truncated = visit(app.as_ref(), 0, &mut elements, &mut max_depth, deadline);
+    let elapsed_ms = start.elapsed().as_millis();
+
+    if elements.len() <= 1 {
+        return Err(format!(
+            "focused app (pid {pid}) returned an empty tree — AX bridge is not \
+             serving this process (the R1 Electron failure mode)"
+        ));
+    }
+
+    Ok(Walk {
+        pid,
+        app_name,
+        elements,
+        max_depth,
+        elapsed_ms,
+        truncated,
+        manual_ax_result,
+    })
+}
+
+/// Walk the frontmost application's AX tree.
+///
+/// The walk runs on a worker thread so a wedged cross-process AX call (which the
+/// per-message timeout does not always honour) cannot hang the probe: after
+/// `WALK_HARD_TIMEOUT_SECS` we abandon the thread and return an error. All AX
+/// objects are created and dropped on that thread; only the plain-data `Walk`
+/// crosses back.
 pub fn walk_frontmost() -> Result<Walk, String> {
-    unsafe {
-        let app = frontmost_app()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = unsafe { walk_frontmost_inner() };
+        let _ = tx.send(result);
+    });
 
-        // Don't hang on an unresponsive app.
-        AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
-
-        let mut pid: i32 = 0;
-        AXUIElementGetPid(app.as_ref(), &mut pid);
-        let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
-
-        // Try to unlock the Electron content tree, then give it a beat to build.
-        let manual_ax_result = enable_manual_accessibility(app.as_ref());
-        if manual_ax_result == kAXErrorSuccess {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-
-        let start = Instant::now();
-        let mut elements = Vec::new();
-        let mut max_depth = 0u32;
-        let truncated = visit(app.as_ref(), 0, &mut elements, &mut max_depth);
-        let elapsed_ms = start.elapsed().as_millis();
-
-        if elements.len() <= 1 {
-            return Err(format!(
-                "focused app (pid {pid}) returned an empty tree — AX bridge is not \
-                 serving this process (the R1 Electron failure mode)"
-            ));
-        }
-
-        Ok(Walk {
-            pid,
-            app_name,
-            elements,
-            max_depth,
-            elapsed_ms,
-            truncated,
-            manual_ax_result,
-        })
+    match rx.recv_timeout(std::time::Duration::from_secs(WALK_HARD_TIMEOUT_SECS)) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "AX calls did not return within {WALK_HARD_TIMEOUT_SECS}s — the target app's \
+             accessibility server is not responding. This is itself an R1 data point: \
+             note the app and move on."
+        )),
     }
 }
 
