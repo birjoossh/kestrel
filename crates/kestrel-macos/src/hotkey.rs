@@ -13,7 +13,7 @@
 //!   * blocked on lock/stdout -> run loop wedges, tap "enabled" but deaf
 //!
 //! So the rule here is: **the callback decides swallow-or-pass and nothing
-//! else.** It reads one atomic, pushes the event onto a channel, and returns.
+//! else.** It reads one atomic, pus    hes the event onto a channel, and returns.
 //! It never locks, never prints, never calls the AX API — so it cannot overrun,
 //! deadlock, or poison anything.
 //!
@@ -234,6 +234,23 @@ impl Drop for ReleaseKeyboardOnDrop {
     }
 }
 
+/// `KESTREL_DEBUG=1` traces every key the owner thread sees, with the state it
+/// saw it in. Three rounds of "it stopped responding" could not be told apart
+/// from "the hotkey never arrived" without this.
+fn debug_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KESTREL_DEBUG").is_ok_and(|v| v != "0"))
+}
+
+fn state_name(s: &Session) -> &'static str {
+    match s {
+        Session::Ambient => "AMBIENT",
+        Session::Arming { .. } => "ARMING",
+        Session::Hint(_) => "HINT",
+        Session::Suspended => "SUSPENDED",
+    }
+}
+
 fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         let _guard = ReleaseKeyboardOnDrop;
@@ -241,11 +258,45 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
 
         while let Ok(msg) = rx.recv() {
             session = match msg {
-                Msg::Key(key) => on_key(session, key, &tx),
-                Msg::Walked(result) => on_walked(session, *result),
+                Msg::Key(key) => {
+                    if debug_enabled() {
+                        eprintln!(
+                            "[kestrel] {} key code={} ch={:?} alt={} cmd={} ctrl={}{}",
+                            state_name(&session),
+                            key.keycode,
+                            key.ch,
+                            key.alt,
+                            key.cmd,
+                            key.ctrl,
+                            if key.is_activation() { "  <ACTIVATION>" } else { "" }
+                        );
+                    }
+                    on_key(session, key, &tx)
+                }
+                Msg::Walked(result) => {
+                    if debug_enabled() {
+                        eprintln!(
+                            "[kestrel] {} walked -> {}",
+                            state_name(&session),
+                            match result.as_ref() {
+                                Ok(w) => format!("{} elements", w.elements.len()),
+                                Err(e) => format!("error: {e}"),
+                            }
+                        );
+                    }
+                    on_walked(session, *result)
+                }
             };
         }
+        eprintln!("\nkestrel: input channel closed.");
     });
+}
+
+/// Say, unmistakably, that the keyboard is the app's again. Without this the
+/// end of a hint session is invisible and the next thing you type silently
+/// lands in whatever app is focused.
+fn announce_ambient() {
+    println!("  [AMBIENT — ⌥Space to hint again]");
 }
 
 fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
@@ -280,6 +331,7 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
             if key.keycode == VK_ESCAPE {
                 CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
                 println!("  (cancelled)");
+                announce_ambient();
                 return Session::Ambient;
             }
             if key.is_activation() {
@@ -331,13 +383,14 @@ fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
         Action::Dismiss => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
             println!("\n  (dismissed)");
+            announce_ambient();
             Some(Session::Ambient)
         }
         Action::Activate { label, frame } => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
             match frame {
                 Some(f) => {
-                    println!("\n  -> {label}");
+                    println!("\n  -> clicked {label}");
                     // Detached: posting synthetic events must never sit on this
                     // thread while more keys are queued behind it.
                     std::thread::spawn(move || {
@@ -348,6 +401,7 @@ fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
                 }
                 None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
             }
+            announce_ambient();
             Some(Session::Ambient)
         }
     }
@@ -374,6 +428,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
         Err(e) => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
             println!("\nkestrel: could not read the screen: {e}");
+            announce_ambient();
             return Session::Ambient;
         }
     };
@@ -390,6 +445,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
     if targets.is_empty() {
         CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
         println!("\nkestrel: nothing hintable on screen ({total} elements walked).");
+        announce_ambient();
         return Session::Ambient;
     }
 
