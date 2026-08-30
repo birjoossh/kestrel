@@ -7,10 +7,27 @@
 //! Run it once per app while that app is frontmost, across the top-30 dev apps.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::Duration;
 
 use crate::ax::{self, AxElement};
 use crate::permissions;
 use kestrel_core::engine::HintSession;
+
+/// Countdown before the walk, so you can click into the app you want measured
+/// after launching from a terminal. `probe 0` skips it.
+fn focus_countdown(secs: u64) {
+    if secs == 0 {
+        return;
+    }
+    eprint!("focus the target app now: ");
+    for n in (1..=secs).rev() {
+        eprint!("{n}… ");
+        let _ = std::io::stderr().flush();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!("go");
+}
 
 /// Roles a user actually targets — the population R12 cares about. A `Group`
 /// with no name is noise; a `Button` with no name is a coverage failure.
@@ -74,10 +91,12 @@ fn print_hist(title: &str, rows: &[(String, usize)], limit: usize) {
     }
 }
 
-pub fn run() {
+pub fn run(delay_secs: u64) {
     if !permissions::require_accessibility() {
         std::process::exit(1);
     }
+
+    focus_countdown(delay_secs);
 
     let walk = match ax::walk_frontmost() {
         Ok(w) => w,

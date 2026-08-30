@@ -36,7 +36,10 @@ fn main() {
 fn macos_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("probe") => probe::run(),
+        Some("probe") => {
+            let delay = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+            probe::run(delay);
+        }
         Some("click") => cmd_click(&args[1..]),
         Some("-h") | Some("--help") => help(),
         None => banner(),
@@ -77,8 +80,10 @@ fn help() {
         "kestrel-macos {}\n\n\
          USAGE:\n  \
          kestrel-macos               print status\n  \
-         kestrel-macos probe         enumerate the frontmost app's UI and report\n                             \
-         name coverage (R12) + whether the AX bridge is live (R1)\n  \
+         kestrel-macos probe [secs]  after an [secs]-second countdown (default 3,\n                             \
+         time to focus the target app), enumerate the\n                             \
+         frontmost app and report name coverage (R12) +\n                             \
+         whether the AX bridge is live (R1)\n  \
          kestrel-macos click <x> <y> post a synthetic left-click at a screen point\n\n\
          All commands need Accessibility permission. On first run macOS prompts;\n\
          grant it in System Settings > Privacy & Security > Accessibility, then\n\
