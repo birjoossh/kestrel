@@ -235,6 +235,18 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
         );
     }
 
+    // How many on-screen actionable elements would get a badge painted over
+    // them — the clutter number. Self-labelling controls should dominate.
+    let rendered = |src: Option<&str>| {
+        matches!(src, Some("AXTitle") | Some("AXValue") | Some(ax::STATIC_TEXT_SOURCE))
+    };
+    let badged = visible.iter().filter(|e| !rendered(e.name_source)).count();
+    println!(
+        "  would be badged:     {badged:>6} / {:<6}  {:.1}%  (rest are self-labelling)",
+        visible.len(),
+        pct(badged, visible.len())
+    );
+
     // Where the names come from — a tree that only names via AXValue behaves
     // very differently from one with real AXTitles.
     let src_hist = histogram(all.iter().filter_map(|e| e.name_source));

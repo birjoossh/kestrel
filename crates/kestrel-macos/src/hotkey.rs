@@ -528,15 +528,23 @@ fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -
 /// Does the app itself paint this name on screen?
 ///
 /// `AXTitle` is the control's own visible label and `AXValue` is its displayed
-/// contents — the user can read both. `AXDescription` and `AXHelp` are
-/// accessibility metadata for controls that show only an icon, and an element
-/// with no name at all gets a synthetic code. Those three need a badge.
+/// contents — the user can read both. So is a label adopted from a descendant
+/// `AXStaticText`: a file row reading "replay.rs" is legible whether or not the
+/// row itself claims that name, and badging it would print a code on top of
+/// text the user is already reading.
+///
+/// `AXDescription` and `AXHelp` are accessibility metadata for controls that
+/// show only an icon, and an element with no name at all gets a synthetic code.
+/// Those need a badge.
 ///
 /// Imperfect: web and Electron apps sometimes route an invisible `aria-label`
 /// through `AXTitle`. That errs toward drawing fewer badges, which is the less
 /// intrusive way to be wrong.
 fn name_is_rendered(source: Option<&str>) -> bool {
-    matches!(source, Some("AXTitle") | Some("AXValue"))
+    matches!(
+        source,
+        Some("AXTitle") | Some("AXValue") | Some(ax::STATIC_TEXT_SOURCE)
+    )
 }
 
 /// Roles worth putting a hint on.

@@ -449,6 +449,8 @@ unsafe fn visit_visible(
         *max_depth = depth;
     }
     let (name, name_source) = resolve_name(el);
+    let had_own_name = name.is_some();
+    let my_idx = out.len();
     out.push(AxElement { role, name, name_source, frame, depth });
 
     if depth >= depth_cap {
@@ -481,7 +483,62 @@ unsafe fn visit_visible(
             truncated = true;
         }
     }
+
+    // Decide whether this element's label is something the user can already
+    // read on screen, using the text actually inside it.
+    if let Some(text) = borrowed_static_text(out, my_idx) {
+        if !had_own_name {
+            // A row or cell usually carries no name of its own — the text the
+            // user reads lives in a descendant. Adopt it, so the element counts
+            // as self-labelling rather than falling through to a synthetic code
+            // and getting a badge printed over legible text.
+            out[my_idx].name = Some(text);
+            out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
+        } else if matches!(out[my_idx].name_source, Some("AXDescription") | Some("AXHelp")) {
+            // The element has an accessibility description *and* shows text.
+            // If they agree, the description is not hidden metadata — it is
+            // what is printed on screen (a status-bar item reading "UTF-8"),
+            // so it needs no badge either.
+            let name = out[my_idx].name.clone().unwrap_or_default();
+            if same_label(&name, &text) {
+                out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
+            }
+        }
+    }
+
     truncated
+}
+
+/// Name source for a label adopted from a descendant's on-screen text. Kept
+/// distinct from `AXValue` so callers can tell an inherited label from an
+/// element's own.
+pub const STATIC_TEXT_SOURCE: &str = "AXStaticText(descendant)";
+
+/// Do an accessibility name and some on-screen text refer to the same thing?
+/// Deliberately loose: apps routinely pad one or the other ("Send" vs "Send
+/// Message"), and the cost of a false match is one missing badge on a control
+/// the user can read anyway.
+fn same_label(name: &str, text: &str) -> bool {
+    let a = name.trim().to_lowercase();
+    let b = text.trim().to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.contains(&b) || b.contains(&a)
+}
+
+/// The first readable static text inside the subtree rooted at `idx`, if the
+/// subtree is small enough that the text plausibly *is* this element's label.
+/// A deep container's first text is not its name, so only shallow lookups count.
+fn borrowed_static_text(out: &[AxElement], idx: usize) -> Option<String> {
+    const MAX_LOOKAHEAD: usize = 12;
+    let parent_depth = out[idx].depth;
+    out.iter()
+        .skip(idx + 1)
+        .take(MAX_LOOKAHEAD)
+        .take_while(|e| e.depth > parent_depth)
+        .find(|e| e.role == "AXStaticText" && e.name.is_some())
+        .and_then(|e| e.name.clone())
 }
 
 /// How many subtrees the visible pass chose not to descend into.
@@ -701,5 +758,65 @@ pub fn ax_error_str(err: AXError) -> &'static str {
         -25202 => "kAXErrorInvalidUIElement",
         -25211 => "kAXErrorAPIDisabled",
         _ => "other AXError",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(role: &str, name: Option<&str>, source: Option<&'static str>, depth: u32) -> AxElement {
+        AxElement {
+            role: role.to_string(),
+            name: name.map(str::to_string),
+            name_source: source,
+            frame: None,
+            depth,
+        }
+    }
+
+    #[test]
+    fn a_row_borrows_the_text_printed_inside_it() {
+        // An Explorer row shows "replay.rs" but claims no name of its own.
+        let out = vec![
+            el("AXRow", None, None, 3),
+            el("AXCell", None, None, 4),
+            el("AXStaticText", Some("replay.rs"), Some("AXValue"), 5),
+        ];
+        assert_eq!(borrowed_static_text(&out, 0).as_deref(), Some("replay.rs"));
+    }
+
+    #[test]
+    fn text_outside_the_subtree_is_not_borrowed() {
+        // The sibling that follows is at the same depth, so it belongs to
+        // someone else — taking its text would label the row with its
+        // neighbour's name.
+        let out = vec![
+            el("AXRow", None, None, 3),
+            el("AXStaticText", Some("next row"), Some("AXValue"), 3),
+        ];
+        assert_eq!(borrowed_static_text(&out, 0), None);
+    }
+
+    #[test]
+    fn an_element_with_no_descendants_borrows_nothing() {
+        let out = vec![el("AXButton", None, None, 2)];
+        assert_eq!(borrowed_static_text(&out, 0), None);
+    }
+
+    #[test]
+    fn a_description_matching_the_visible_text_counts_as_the_same_label() {
+        assert!(same_label("UTF-8", "UTF-8"));
+        assert!(same_label("Send", "  send  "));
+        // Apps pad one side or the other constantly.
+        assert!(same_label("Send", "Send Message"));
+        assert!(same_label("Toggle Panel (⌘J)", "Toggle Panel"));
+    }
+
+    #[test]
+    fn an_icon_only_description_does_not_match_unrelated_text() {
+        assert!(!same_label("Archive", "Inbox"));
+        assert!(!same_label("", "anything"));
+        assert!(!same_label("anything", ""));
     }
 }
