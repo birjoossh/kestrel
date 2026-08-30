@@ -22,7 +22,6 @@ use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::CFArrayRef;
-use core_foundation_sys::string::CFStringRef;
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef};
 use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
 use core_foundation_sys::number::{kCFNumberSInt32Type, CFNumberGetValue, CFNumberRef};
@@ -120,9 +119,6 @@ const VISIBLE_DEADLINE_MS: u64 = 1500;
 /// items (File, Edit, …) plus the contents of an open menu, without descending
 /// into every closed menu's items.
 const MENUBAR_DEPTH: u32 = 4;
-/// The Dock and the menu-bar extras are shallow trees; this is plenty and keeps
-/// the cost of walking three extra processes small.
-const SYSTEM_UI_DEPTH: u32 = 8;
 /// Margin (px) added around the focused window when deciding if an element is
 /// "on screen" — catches elements that overhang the frame slightly.
 const VISIBLE_MARGIN: f64 = 4.0;
@@ -284,52 +280,6 @@ unsafe fn dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     } else {
         None
     }
-}
-
-/// Read a string-valued entry from a CG window-info dictionary.
-unsafe fn dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
-    let k = CFString::new(key);
-    let v = CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void);
-    if v.is_null() {
-        return None;
-    }
-    Some(CFString::wrap_under_get_rule(v as CFStringRef).to_string())
-}
-
-/// System UI that lives in its own processes rather than the focused app: the
-/// Dock, and the menu-bar extras on the right (Control Center on Ventura+,
-/// SystemUIServer before it). Without these, obvious on-screen targets — every
-/// Dock icon, the Wi-Fi and battery menus — are simply absent from the hint
-/// namespace.
-const SYSTEM_UI_OWNERS: &[&str] = &["Dock", "Control Center", "SystemUIServer"];
-
-/// PIDs of the system-UI processes currently showing something on screen.
-unsafe fn system_ui_pids() -> Vec<(String, i32)> {
-    let arr_ref =
-        CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, K_CG_NULL_WINDOW_ID);
-    if arr_ref.is_null() {
-        return Vec::new();
-    }
-    let arr = CFArray::<*const c_void>::wrap_under_create_rule(arr_ref);
-
-    let mut found: Vec<(String, i32)> = Vec::new();
-    for item in arr.iter() {
-        let dict = *item as CFDictionaryRef;
-        let Some(owner) = dict_string(dict, "kCGWindowOwnerName") else {
-            continue;
-        };
-        if !SYSTEM_UI_OWNERS.contains(&owner.as_str()) {
-            continue;
-        }
-        let Some(pid) = dict_i32(dict, "kCGWindowOwnerPID") else {
-            continue;
-        };
-        // One process can own several windows; walk it once.
-        if !found.iter().any(|(_, p)| *p == pid) {
-            found.push((owner, pid));
-        }
-    }
-    found
 }
 
 /// PID of the frontmost normal (layer 0) on-screen window's owner, skipping our
@@ -596,29 +546,6 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
                 MENUBAR_DEPTH,
             );
         }
-    }
-
-    // The Dock and the menu-bar extras belong to other processes entirely, so
-    // they need their own roots. No window pruning: they sit outside the
-    // focused window by definition.
-    for (_owner, ui_pid) in system_ui_pids() {
-        if ui_pid == pid {
-            continue; // already covered by the app walk
-        }
-        let Some(ui_app) = AxElem::from_create(AXUIElementCreateApplication(ui_pid)) else {
-            continue;
-        };
-        AXUIElementSetMessagingTimeout(ui_app.as_ref(), MESSAGING_TIMEOUT_SECS);
-        visit_visible(
-            ui_app.as_ref(),
-            0,
-            &mut elements,
-            &mut max_depth,
-            deadline,
-            None,
-            &mut deferred,
-            SYSTEM_UI_DEPTH,
-        );
     }
 
     let elapsed_ms = start.elapsed().as_millis();

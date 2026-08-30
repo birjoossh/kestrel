@@ -560,12 +560,6 @@ fn is_hintable(role: &str) -> bool {
             | "AXRow"
             | "AXCell"
             | "AXOutlineRow"
-            // Dock icons and the menu-bar extras (Wi-Fi, battery, clock), which
-            // live in the Dock / Control Center processes rather than the
-            // focused app.
-            | "AXDockItem"
-            | "AXStatusItem"
-            | "AXMenuExtra"
     )
 }
 

@@ -54,10 +54,6 @@ const ACTIONABLE_ROLES: &[&str] = &[
     "AXStepper",
     "AXSegmentedControl",
     "AXToolbarButton",
-    // System UI walked as extra roots: Dock icons and menu-bar extras.
-    "AXDockItem",
-    "AXStatusItem",
-    "AXMenuExtra",
 ];
 
 /// Container roles reported separately — navigable, but labelled compositionally.
