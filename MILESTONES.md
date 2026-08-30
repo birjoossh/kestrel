@@ -33,26 +33,28 @@ Final review outcome: no correctness blockers. Fixed one latent mode-FSM edge ca
 
 ## Milestone 1.5 — macOS integration bring-up (`crates/kestrel-macos`) — NEXT
 
-Plan: `docs/superpowers/plans/` (to be written)
+Plan: no standalone plan doc — tasks tracked in the table below.
 Scope: the smallest real macOS app that closes the loop — global hotkey → enumerate the frontmost app's UI via the AX API → hint overlay → typed label / `/` search routed through `kestrel-core` → synthetic click. This is the vehicle for the PRD §15 M0 spikes (R1 Electron probe, R12 name coverage) and the foundation for the M1 alpha.
 
 **Ruling R-SCOPE-2 (amends R-SCOPE-1):** *writing* the macOS integration code is in scope for autonomous work. *Running and verifying* it is not — it requires a human to grant Accessibility + Input Monitoring TCC permissions and to exercise it against real installed apps. Tasks below are split accordingly.
 
-Impl language: lean Rust-only via `objc2` / `core-foundation` / `accessibility-sys` to keep one source of truth; a thin Swift helper is the fallback if AX ergonomics force it. Decide in the plan.
+Impl language: Rust-only. AX + CoreFoundation via `accessibility-sys` 0.2 + `core-foundation` 0.10 (raw FFI, RAII-wrapped). No Swift helper needed so far.
 
 | Task | Status | Notes |
 |---|---|---|
 | 1. Scaffold `crates/kestrel-macos` bin crate; add workspace member; depend on `kestrel-core` | done | builds/runs/clippy-clean on macOS; non-macOS build degrades to a stub `main` |
-| 2. AX enumeration — walk the frontmost app's element tree, emit `Vec<ElementSources>` + screen bounds per element | todo — buildable now | verification needs human (task 9) |
-| 3. Global activation hotkey (⌥Space) + panic key via `CGEventTap` / `RegisterEventHotKey` | todo — buildable now | tap install fails silently under Secure Input Mode — detect it |
-| 4. Hint overlay — borderless non-activating `NSWindow`, draw labels at element bounds via CoreGraphics | todo — buildable now | visual QA needs human |
-| 5. Input loop — typed label / `/` query routed through `kestrel-core` `HintSession` + `ModeMachine` | todo — buildable now | pure wiring; unit-testable |
+| 2. AX enumeration — walk the frontmost app's element tree, emit `Vec<ElementSources>` + screen bounds per element | done | `src/ax.rs`: RAII `AxElem` guard, 2 s messaging timeout, depth/element safety caps, name priority AXTitle > AXDescription > AXValue > AXHelp mirroring `kestrel-core::label` |
+| 3. Global activation hotkey (⌥Space) + panic key via `CGEventTap` / `RegisterEventHotKey` | todo — buildable now | tap install fails silently under Secure Input Mode — detect it (helper already in `permissions.rs`) |
+| 4. Hint overlay — borderless non-activating `NSWindow`, draw labels at element bounds via CoreGraphics | todo — buildable now | visual QA needs human; `AxElement.frame` already carries the rects |
+| 5. Input loop — typed label / `/` query routed through `kestrel-core` `HintSession` + `ModeMachine` | todo — buildable now | pure wiring; unit-testable. `probe` already builds a `HintSession` from live AX names |
 | 6. Action dispatch — synthetic click via `CGEventPost` at the chosen element's point | todo — buildable now | verification needs human |
-| 7. Permission bootstrap + Secure Input Mode detection + clear "not granted / suspended" messaging (PRD §11.2, §11.6) | todo — buildable now | |
-| 8. R1/R12 instrumentation — `--probe` mode dumping per-app element count and accessible-name coverage % to stdout | todo — buildable now | produces the M0 numbers once a human runs it |
-| 9. **Human bring-up:** `cargo run -p kestrel-macos`, grant Accessibility + Input Monitoring, run `--probe` against the top-30 dev apps, report failures | blocked — requires human + real apps | gate: R12 name coverage ≥85%; R1 = does VS Code/Slack return a tree at all |
+| 7. Permission bootstrap + Secure Input Mode detection + clear "not granted / suspended" messaging (PRD §11.2, §11.6) | done | `src/permissions.rs`: `AXIsProcessTrustedWithOptions` (prompts), `IsSecureEventInputEnabled` via Carbon; `probe` gates on it and exits 1 with guidance — verified on-device |
+| 8. R1/R12 instrumentation — `probe` subcommand dumping element count, name coverage %, role histograms | done | `src/probe.rs`: overall + actionable-role coverage, "named + has frame" (hintable) count, name-source histogram, unnamed-role breakdown, R1/R12 verdicts vs the 85% gate |
+| 9. **Human bring-up:** `cargo run -p kestrel-macos probe`, grant Accessibility, run against the top-30 dev apps, report failures | blocked — requires human + real apps | gate: R12 actionable-name coverage ≥85%; R1 = does VS Code/Slack return a tree at all. Permission gate confirmed working (exits 1, prints instructions) |
 
 Exit: a human can hotkey-activate, see hints over a native app, type a label, and land a click — plus R1/R12 measurements captured for the M0 go/no-go.
+
+**Progress 2026-08-30:** tasks 1, 2, 7, 8 done on branch `kestrel-macos`. `cargo run -p kestrel-macos probe` compiles/clippy-clean, and on this machine correctly hits the Accessibility permission gate (nothing trusted yet) and exits with instructions. Getting an actual R1/R12 number is task 9 — needs a human to grant the permission and run it while each target app is frontmost. Tasks 3–6 (hotkey, overlay, input loop, click) are the remaining interactive-app work.
 
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 
