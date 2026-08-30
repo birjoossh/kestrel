@@ -35,13 +35,13 @@ use std::sync::OnceLock;
 
 use core_foundation_sys::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::runloop::{
-    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRun,
-    CFRunLoopSourceRef,
+    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopSourceRef,
 };
 
 use crate::ax::{self, Walk};
 use crate::controller::{Action, Controller, Target};
 use crate::dispatch;
+use crate::overlay::{self, HintLabel};
 use crate::permissions;
 
 // --- CoreGraphics event-tap FFI -------------------------------------------
@@ -292,6 +292,22 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
     });
 }
 
+/// Push the controller's current hints to the on-screen overlay.
+fn paint(controller: &Controller) {
+    let labels: Vec<HintLabel> = controller
+        .hints()
+        .into_iter()
+        .filter_map(|h| {
+            h.frame.map(|f| HintLabel {
+                text: h.text.to_string(),
+                frame: f,
+                dimmed: !h.matching,
+            })
+        })
+        .collect();
+    overlay::show(labels);
+}
+
 /// Say, unmistakably, that the keyboard is the app's again. Without this the
 /// end of a hint session is invisible and the next thing you type silently
 /// lands in whatever app is focused.
@@ -310,6 +326,7 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
             }
             _ => {
                 CAPTURE.store(CAP_SUSPENDED, Ordering::Relaxed);
+                overlay::hide();
                 println!("\nkestrel: SUSPENDED (⌥Z to resume).");
                 Session::Suspended
             }
@@ -330,6 +347,7 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
         Session::Arming { mut pending } => {
             if key.keycode == VK_ESCAPE {
                 CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+                overlay::hide();
                 println!("  (cancelled)");
                 announce_ambient();
                 return Session::Ambient;
@@ -345,6 +363,7 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
             // The app is getting this chord; step out of the way.
             if key.cmd || key.ctrl {
                 CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+                overlay::hide();
                 println!();
                 return Session::Ambient;
             }
@@ -374,20 +393,21 @@ fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
     match action {
         Action::Nothing => None,
         Action::Redraw => {
-            // Keys are (correctly) reaching no app at all, so without this echo
-            // the session is blind.
+            paint(controller);
             print!("\r\x1b[2K  {}", controller.status_line());
             let _ = std::io::Write::flush(&mut std::io::stdout());
             None
         }
         Action::Dismiss => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            overlay::hide();
             println!("\n  (dismissed)");
             announce_ambient();
             Some(Session::Ambient)
         }
         Action::Activate { label, frame } => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            overlay::hide();
             match frame {
                 Some(f) => {
                     println!("\n  -> clicked {label}");
@@ -427,6 +447,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
         Ok(w) => w,
         Err(e) => {
             CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            overlay::hide();
             println!("\nkestrel: could not read the screen: {e}");
             announce_ambient();
             return Session::Ambient;
@@ -457,6 +478,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
         controller.labels().len(),
         walk.elapsed_ms
     );
+    paint(&controller);
     print_labels(&controller);
     println!("  type a label · / search · Esc dismiss");
 
@@ -633,8 +655,10 @@ pub fn run() -> Result<(), String> {
     println!("  ^C      quit");
     println!("\nAmbient: nothing is captured until you press ⌥Space.");
 
-    unsafe { CFRunLoopRun() };
-    Ok(())
+    // Hand the main thread to AppKit. Its run loop is the same one the tap's
+    // source was just added to, so this serves both the keyboard tap and the
+    // overlay's drawing.
+    overlay::run_app_loop();
 }
 
 #[cfg(test)]

@@ -1,14 +1,15 @@
 //! `kestrel-macos` — the macOS integration binary (Milestone 1.5).
 //!
-//! Implemented so far:
-//!   - task 2: AX element enumeration of the frontmost app (`ax` module)
-//!   - task 7: Accessibility-trust check + Secure Input Mode detection
-//!     (`permissions` module)
+//! All of Milestone 1.5 is implemented here:
+//!   - task 2: AX element enumeration of the frontmost app (`ax`)
+//!   - task 3: global ⌥Space hotkey + key capture (`hotkey`)
+//!   - task 4: on-screen hint overlay (`overlay`)
+//!   - task 5: HINT input loop over `kestrel-core` (`controller`)
+//!   - task 6: synthetic click dispatch (`dispatch`)
+//!   - task 7: permission bootstrap + Secure Input detection (`permissions`)
 //!   - task 8: `probe` subcommand producing the R1/R12 measurements
 //!
-//! Not yet implemented (Milestone 1.5, tasks 3–6): global activation hotkey,
-//! hint overlay window, input loop wired to `kestrel-core`, synthetic click
-//! dispatch. See `MILESTONES.md` § "Milestone 1.5".
+//! See `MILESTONES.md` § "Milestone 1.5".
 
 #[cfg(target_os = "macos")]
 mod ax;
@@ -18,6 +19,8 @@ mod controller;
 mod dispatch;
 #[cfg(target_os = "macos")]
 mod hotkey;
+#[cfg(target_os = "macos")]
+mod overlay;
 #[cfg(target_os = "macos")]
 mod permissions;
 #[cfg(target_os = "macos")]
@@ -109,12 +112,7 @@ fn banner() {
     println!("kestrel-macos {} — scaffold", env!("CARGO_PKG_VERSION"));
     println!("core engine linked; starting mode: {:?}", fsm.current());
     println!();
+    println!("Run `kestrel-macos run`   to use it (⌥Space activates hints).");
     println!("Run `kestrel-macos probe` for the R1/R12 measurement.");
     println!("Run `kestrel-macos --help` for usage.");
-    println!();
-    println!("Not yet implemented (Milestone 1.5, tasks 3–6):");
-    println!("  3. global activation hotkey (⌥Space) + panic key");
-    println!("  4. hint overlay window");
-    println!("  5. input loop wired to kestrel-core");
-    println!("  6. synthetic click dispatch");
 }

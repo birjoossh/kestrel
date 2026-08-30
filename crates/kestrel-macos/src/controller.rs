@@ -22,6 +22,15 @@ pub struct Target {
     pub frame: Option<(f64, f64, f64, f64)>,
 }
 
+/// One hint as the overlay should draw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hint<'a> {
+    pub text: &'a str,
+    pub frame: Option<(f64, f64, f64, f64)>,
+    /// False once the query has ruled this target out; draw it dimmed.
+    pub matching: bool,
+}
+
 /// What the caller should do after feeding a keystroke.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -98,6 +107,41 @@ impl Controller {
     /// Current search matches as indices into `targets`, for overlay highlighting.
     pub fn search_matches(&self) -> &[usize] {
         self.search.as_ref().map(|s| s.matches.as_slice()).unwrap_or(&[])
+    }
+
+    /// What the overlay should paint: every target's label, where it sits, and
+    /// whether it still matches what the user has typed. Non-matching hints are
+    /// reported rather than dropped so the caller can dim them in place —
+    /// positions that stay put are easier to track than a list that reflows.
+    pub fn hints(&self) -> Vec<Hint<'_>> {
+        self.labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| Hint {
+                text: label.as_str(),
+                frame: self.targets.get(i).and_then(|t| t.frame),
+                matching: self.is_matching(i),
+            })
+            .collect()
+    }
+
+    fn is_matching(&self, idx: usize) -> bool {
+        match self.input_mode {
+            InputMode::Search => match &self.search {
+                // An empty query matches everything; a real one only its hits.
+                Some(s) if self.buffer.is_empty() => {
+                    let _ = s;
+                    true
+                }
+                Some(s) => s.matches.contains(&idx),
+                None => true,
+            },
+            InputMode::Label if self.buffer.is_empty() => true,
+            InputMode::Label => self
+                .labels
+                .get(idx)
+                .is_some_and(|l| l.starts_with(&self.buffer)),
+        }
     }
 
     /// One-line view of what the user has typed and where it points — the
