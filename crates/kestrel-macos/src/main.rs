@@ -17,6 +17,8 @@ mod controller;
 #[cfg(target_os = "macos")]
 mod dispatch;
 #[cfg(target_os = "macos")]
+mod hotkey;
+#[cfg(target_os = "macos")]
 mod permissions;
 #[cfg(target_os = "macos")]
 mod probe;
@@ -39,6 +41,12 @@ fn macos_main() {
         Some("probe") => {
             let delay = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
             probe::run(delay);
+        }
+        Some("run") => {
+            if let Err(e) = hotkey::run() {
+                eprintln!("kestrel-macos: {e}");
+                std::process::exit(1);
+            }
         }
         Some("click") => cmd_click(&args[1..]),
         Some("-h") | Some("--help") => help(),
@@ -80,6 +88,7 @@ fn help() {
         "kestrel-macos {}\n\n\
          USAGE:\n  \
          kestrel-macos               print status\n  \
+         kestrel-macos run           listen for the ⌥Space hint hotkey (^C quits)\n  \
          kestrel-macos probe [secs]  after an [secs]-second countdown (default 3,\n                             \
          time to focus the target app), enumerate the\n                             \
          frontmost app and report name coverage (R12) +\n                             \

@@ -1,0 +1,362 @@
+//! Task 3: global activation hotkey and key capture via `CGEventTap`.
+//!
+//! Installs a session-level event tap on the run loop. In AMBIENT the tap is a
+//! pure pass-through — every keystroke reaches the focused app untouched, which
+//! is the PRD's ambient-default promise (§7.1). Only after the activation key
+//! (⌥Space) do we swallow keys, and only until the hint resolves or is
+//! dismissed.
+//!
+//! The tap needs Accessibility trust, and is silently starved while another
+//! process holds Secure Input Mode (§11.2) — both checked before we install.
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use core_foundation_sys::base::{CFRelease, CFTypeRef};
+use core_foundation_sys::runloop::{
+    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRun,
+    CFRunLoopSourceRef,
+};
+
+use crate::ax;
+use crate::controller::{Action, Controller, Target};
+use crate::dispatch;
+use crate::permissions;
+
+// --- CoreGraphics event-tap FFI -------------------------------------------
+
+type CGEventRef = *mut c_void;
+type CGEventTapProxy = *mut c_void;
+type CFMachPortRef = *mut c_void;
+type CGEventType = u32;
+type CGEventTapCallBack = extern "C" fn(
+    proxy: CGEventTapProxy,
+    etype: CGEventType,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef;
+
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+const FLAG_ALT: u64 = 0x0008_0000;
+const FLAG_CMD: u64 = 0x0010_0000;
+const FLAG_CTRL: u64 = 0x0004_0000;
+
+// Virtual key codes we care about by identity rather than character.
+const VK_SPACE: i64 = 49;
+const VK_ESCAPE: i64 = 53;
+const VK_RETURN: i64 = 36;
+const VK_DELETE: i64 = 51;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventKeyboardGetUnicodeString(
+        event: CGEventRef,
+        max_len: usize,
+        actual_len: *mut usize,
+        buf: *mut u16,
+    );
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFMachPortCreateRunLoopSource(
+        allocator: *const c_void,
+        port: CFMachPortRef,
+        order: isize,
+    ) -> CFRunLoopSourceRef;
+}
+
+// --- session state --------------------------------------------------------
+
+/// What the tap is currently doing with keystrokes.
+enum Phase {
+    /// Pass everything through; watch only for the activation chord.
+    Ambient,
+    /// Hint session live: swallow keys and feed them to the controller.
+    Hint(Box<Controller>),
+    /// Panic-suspended: pass everything through, ignore the activation chord.
+    Suspended,
+}
+
+struct State {
+    phase: Phase,
+    tap: usize, // CFMachPortRef as an integer so State stays Send
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Character for a key-down event, honouring the user's keyboard layout.
+unsafe fn event_char(event: CGEventRef) -> Option<char> {
+    let mut buf = [0u16; 4];
+    let mut len: usize = 0;
+    CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
+    if len == 0 {
+        return None;
+    }
+    String::from_utf16_lossy(&buf[..len]).chars().next()
+}
+
+/// Build a hint session over what is currently on screen.
+///
+/// KNOWN LIMITATION: this runs synchronously inside the tap callback. Measured
+/// visible-pass times are 22 ms (VS Code) to 95 ms (Mail), comfortably inside
+/// the OS's tap timeout, but a pathologically slow app could trip it — we
+/// re-arm the tap when that happens, at the cost of a dropped keystroke. The
+/// proper fix is to enumerate off the callback thread and paint when ready;
+/// that lands with the overlay (task 4), which needs the same plumbing.
+fn begin_hint() -> Option<Controller> {
+    let walk = match ax::walk_visible() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("kestrel: could not read the screen: {e}");
+            return None;
+        }
+    };
+
+    let targets: Vec<Target> = walk
+        .elements
+        .iter()
+        .filter(|e| is_hintable(&e.role))
+        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
+        .map(|e| Target { name: e.name.clone(), frame: e.frame })
+        .collect();
+
+    if targets.is_empty() {
+        eprintln!("kestrel: nothing hintable on screen.");
+        return None;
+    }
+
+    let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
+    let controller = Controller::enter(targets);
+
+    println!("\n── HINT: {app} ── {} targets ──", controller.labels().len());
+    for (i, label) in controller.labels().iter().enumerate() {
+        print!("  {label}");
+        if (i + 1) % 6 == 0 {
+            println!();
+        }
+    }
+    println!("\n  type a label · / to search · Esc to dismiss");
+    Some(controller)
+}
+
+/// Roles worth putting a hint on. Deliberately narrower than the probe's
+/// `ACTIONABLE_ROLES`: containers are navigable but hinting every table row is
+/// noise for a first pass.
+fn is_hintable(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXTextField"
+            | "AXTextArea"
+            | "AXPopUpButton"
+            | "AXComboBox"
+            | "AXMenuButton"
+            | "AXTabButton"
+            | "AXDisclosureTriangle"
+            | "AXSegmentedControl"
+            | "AXToolbarButton"
+            | "AXSlider"
+            | "AXMenuBarItem"
+    )
+}
+
+/// Carry out what the controller decided. Returns true if the hint session is
+/// over.
+fn apply(action: Action) -> bool {
+    match action {
+        Action::Nothing => false,
+        Action::Redraw => false,
+        Action::Dismiss => {
+            println!("  (dismissed)");
+            true
+        }
+        Action::Activate { label, frame } => {
+            match frame {
+                Some(f) => {
+                    if let Err(e) = dispatch::click_frame(f) {
+                        eprintln!("  click failed: {e}");
+                    } else {
+                        println!("  -> clicked \"{label}\"");
+                    }
+                }
+                None => println!("  -> \"{label}\" has no screen rectangle; nothing clicked"),
+            }
+            true
+        }
+    }
+}
+
+extern "C" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    etype: CGEventType,
+    event: CGEventRef,
+    _user_info: *mut c_void,
+) -> CGEventRef {
+    // The OS disables a tap that is too slow, or when the user takes over.
+    // Re-arm it rather than silently going deaf.
+    if etype == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || etype == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        if let Ok(guard) = STATE.lock() {
+            if let Some(state) = guard.as_ref() {
+                unsafe { CGEventTapEnable(state.tap as CFMachPortRef, true) };
+            }
+        }
+        return event;
+    }
+
+    if etype != K_CG_EVENT_KEY_DOWN {
+        return event;
+    }
+
+    let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+    let flags = unsafe { CGEventGetFlags(event) };
+    let alt = flags & FLAG_ALT != 0;
+    let cmd = flags & FLAG_CMD != 0;
+    let ctrl = flags & FLAG_CTRL != 0;
+
+    let Ok(mut guard) = STATE.lock() else {
+        return event;
+    };
+    let Some(state) = guard.as_mut() else {
+        return event;
+    };
+
+    // Panic key (⌥Z): toggle full suspension from any phase. Always swallowed.
+    if alt && !cmd && !ctrl && unsafe { event_char(event) } == Some('z') {
+        state.phase = match state.phase {
+            Phase::Suspended => {
+                println!("kestrel: resumed.");
+                Phase::Ambient
+            }
+            _ => {
+                println!("kestrel: SUSPENDED (⌥Z to resume).");
+                Phase::Suspended
+            }
+        };
+        return std::ptr::null_mut();
+    }
+
+    match &mut state.phase {
+        Phase::Suspended => event,
+
+        Phase::Ambient => {
+            // Activation chord: ⌥Space. Everything else passes through untouched.
+            if alt && !cmd && !ctrl && keycode == VK_SPACE {
+                drop(guard);
+                let started = begin_hint();
+                if let Ok(mut g) = STATE.lock() {
+                    if let Some(s) = g.as_mut() {
+                        if let Some(c) = started {
+                            s.phase = Phase::Hint(Box::new(c));
+                        }
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+            event
+        }
+
+        Phase::Hint(controller) => {
+            // Command chords are never ours — let the app have them and bail out
+            // of the hint rather than eating a ⌘S.
+            if cmd || ctrl {
+                state.phase = Phase::Ambient;
+                return event;
+            }
+
+            let action = match keycode {
+                VK_ESCAPE => controller.on_escape(),
+                VK_RETURN => controller.on_enter(),
+                VK_DELETE => controller.on_backspace(),
+                _ => match unsafe { event_char(event) } {
+                    Some(c) => controller.on_char(c),
+                    None => Action::Nothing,
+                },
+            };
+
+            if apply(action) {
+                state.phase = Phase::Ambient;
+            }
+            std::ptr::null_mut() // swallow: we are in a mode
+        }
+    }
+}
+
+/// Install the tap and run the loop. Never returns under normal use.
+pub fn run() -> Result<(), String> {
+    if !permissions::require_accessibility() {
+        return Err("Accessibility permission is required for the event tap".into());
+    }
+    if permissions::secure_input_enabled() {
+        eprintln!(
+            "warning: Secure Input Mode is active — macOS will starve the event tap \
+             until the app holding it releases it (often a password field).\n"
+        );
+    }
+
+    let mask: u64 = 1 << K_CG_EVENT_KEY_DOWN;
+    let tap = unsafe {
+        CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_DEFAULT,
+            mask,
+            tap_callback,
+            std::ptr::null_mut(),
+        )
+    };
+    if tap.is_null() {
+        return Err(
+            "CGEventTapCreate returned null — Accessibility (and on some systems \
+             Input Monitoring) must be granted to this binary"
+                .into(),
+        );
+    }
+
+    *STATE.lock().unwrap() = Some(State { phase: Phase::Ambient, tap: tap as usize });
+
+    unsafe {
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+        if source.is_null() {
+            CFRelease(tap as CFTypeRef);
+            return Err("CFMachPortCreateRunLoopSource returned null".into());
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+        CFRelease(source as CFTypeRef);
+    }
+
+    println!("kestrel-macos — listening.");
+    println!("  ⌥Space  activate hints on the focused window");
+    println!("  ⌥Z      panic: suspend / resume");
+    println!("  ^C      quit");
+    println!("\nAmbient: nothing is captured until you press ⌥Space.");
+
+    unsafe { CFRunLoopRun() };
+    Ok(())
+}
