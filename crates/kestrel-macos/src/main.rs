@@ -91,7 +91,7 @@ fn help() {
         "kestrel-macos {}\n\n\
          USAGE:\n  \
          kestrel-macos               print status\n  \
-         kestrel-macos run           listen for the ⌥Space hint hotkey (^C quits)\n  \
+         kestrel-macos run           listen for the ⌥Space hint toggle (^C quits)\n  \
          kestrel-macos probe [secs]  after an [secs]-second countdown (default 3,\n                             \
          time to focus the target app), enumerate the\n                             \
          frontmost app and report name coverage (R12) +\n                             \

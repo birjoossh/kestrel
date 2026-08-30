@@ -288,7 +288,7 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
                             }
                         );
                     }
-                    on_walked(session, *result)
+                    on_walked(session, *result, &tx)
                 }
             };
         }
@@ -325,11 +325,15 @@ fn paint(controller: &Controller) {
     overlay::show(labels);
 }
 
+/// How long to let the interface react to a click before re-reading its tree.
+/// Too short and we index the old state; too long and the refresh feels slow.
+const POST_CLICK_SETTLE_MS: u64 = 350;
+
 /// Say, unmistakably, that the keyboard is the app's again. Without this the
 /// end of a hint session is invisible and the next thing you type silently
 /// lands in whatever app is focused.
 fn announce_ambient() {
-    println!("  [AMBIENT — ⌥Space to hint again]");
+    println!("  [AMBIENT — ⌥Space for hints]");
 }
 
 fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
@@ -363,14 +367,11 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
 
         Session::Arming { mut pending } => {
             if key.keycode == VK_ESCAPE {
-                CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
-                overlay::hide();
-                println!("  (cancelled)");
-                announce_ambient();
-                return Session::Ambient;
+                return leave_hints("  (cancelled)");
             }
             if key.is_activation() {
-                return Session::Arming { pending }; // already on its way
+                // ⌥Space toggles: pressed again, it stands down.
+                return leave_hints("  (cancelled)");
             }
             pending.push(key);
             Session::Arming { pending }
@@ -379,15 +380,12 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
         Session::Hint(mut controller) => {
             // The app is getting this chord; step out of the way.
             if key.cmd || key.ctrl {
-                CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
-                overlay::hide();
-                println!();
-                return Session::Ambient;
+                return leave_hints("");
             }
             if key.is_activation() {
-                return begin_arming(tx); // re-enumerate
+                return leave_hints("");
             }
-            match feed(&mut controller, key) {
+            match feed(&mut controller, key, tx) {
                 Some(next) => next,
                 None => Session::Hint(controller),
             }
@@ -395,8 +393,21 @@ fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
     }
 }
 
+/// Stand down: release the keyboard, take the overlay away, say so.
+fn leave_hints(note: &str) -> Session {
+    CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+    overlay::hide();
+    if note.is_empty() {
+        println!();
+    } else {
+        println!("{note}");
+    }
+    announce_ambient();
+    Session::Ambient
+}
+
 /// Apply one key to a live hint session. Returns `Some` if the session ended.
-fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
+fn feed(controller: &mut Controller, key: Key, tx: &Sender<Msg>) -> Option<Session> {
     let action = match key.keycode {
         VK_ESCAPE => controller.on_escape(),
         VK_RETURN => controller.on_enter(),
@@ -416,31 +427,28 @@ fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
             let _ = std::io::Write::flush(&mut std::io::stdout());
             None
         }
-        Action::Dismiss => {
-            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
-            overlay::hide();
-            println!("\n  (dismissed)");
-            announce_ambient();
-            Some(Session::Ambient)
-        }
+        Action::Dismiss => Some(leave_hints("\n  (dismissed)")),
         Action::Activate { label, frame } => {
-            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            let Some(f) = frame else {
+                println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked");
+                return Some(leave_hints(""));
+            };
+
+            // Stay in hints. The hotkey is a toggle, so a click is one action
+            // in a session rather than the end of it — but the click will have
+            // changed the interface, so re-enumerate before painting again.
+            println!("\n  -> clicked {label}");
             overlay::hide();
-            match frame {
-                Some(f) => {
-                    println!("\n  -> clicked {label}");
-                    // Detached: posting synthetic events must never sit on this
-                    // thread while more keys are queued behind it.
-                    std::thread::spawn(move || {
-                        if let Err(e) = dispatch::click_frame(f) {
-                            eprintln!("  click failed: {e}");
-                        }
-                    });
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = dispatch::click_frame(f) {
+                    eprintln!("  click failed: {e}");
                 }
-                None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
-            }
-            announce_ambient();
-            Some(Session::Ambient)
+                // Let the app react before we read the tree back.
+                std::thread::sleep(std::time::Duration::from_millis(POST_CLICK_SETTLE_MS));
+                let _ = tx.send(Msg::Walked(Box::new(ax::walk_visible())));
+            });
+            Some(Session::Arming { pending: Vec::new() })
         }
     }
 }
@@ -455,7 +463,7 @@ fn begin_arming(tx: &Sender<Msg>) -> Session {
     Session::Arming { pending: Vec::new() }
 }
 
-fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
+fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -> Session {
     // A cancel or panic-suspend may have overtaken the walk.
     let Session::Arming { pending } = session else {
         return session;
@@ -463,13 +471,7 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
 
     let walk = match result {
         Ok(w) => w,
-        Err(e) => {
-            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
-            overlay::hide();
-            println!("\nkestrel: could not read the screen: {e}");
-            announce_ambient();
-            return Session::Ambient;
-        }
+        Err(e) => return leave_hints(&format!("\nkestrel: could not read the screen: {e}")),
     };
 
     let total = walk.elements.len();
@@ -502,11 +504,12 @@ fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
     );
     paint(&controller);
     print_labels(&controller);
-    println!("  type a label · / search · Tab/⇧Tab next/prev · ⏎ click · Esc dismiss");
+    println!("  type a label · / search · Tab/⇧Tab next/prev · ⏎ click");
+    println!("  hints stay up after a click — ⌥Space or Esc to stand down");
 
     // Replay anything typed while we were enumerating.
     for key in pending {
-        if let Some(next) = feed(&mut controller, key) {
+        if let Some(next) = feed(&mut controller, key, tx) {
             return next;
         }
     }
@@ -686,7 +689,7 @@ pub fn run() -> Result<(), String> {
     spawn_tap_watchdog(tap as usize);
 
     println!("kestrel-macos — listening.");
-    println!("  ⌥Space  activate hints on the focused window");
+    println!("  ⌥Space  toggle hints on the focused window");
     println!("  ⌥Z      panic: suspend / resume");
     println!("  ^C      quit");
     println!("\nAmbient: nothing is captured until you press ⌥Space.");
