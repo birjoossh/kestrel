@@ -1,16 +1,37 @@
 //! Task 3: global activation hotkey and key capture via `CGEventTap`.
 //!
-//! Installs a session-level event tap on the run loop. In AMBIENT the tap is a
-//! pure pass-through — every keystroke reaches the focused app untouched, which
-//! is the PRD's ambient-default promise (§7.1). Only after the activation key
-//! (⌥Space) do we swallow keys, and only until the hint resolves or is
-//! dismissed.
+//! # Architecture
 //!
-//! The tap needs Accessibility trust, and is silently starved while another
-//! process holds Secure Input Mode (§11.2) — both checked before we install.
+//! The event-tap callback runs on the main thread *inside the OS's event
+//! pipeline*, with a hard deadline: until it returns, the keystroke is frozen
+//! in flight. Earlier revisions did real work there — took a mutex shared with
+//! four other threads, mutated a state machine, printed to the terminal — and
+//! every failure mode that produced was invisible:
+//!
+//!   * callback too slow      -> OS disables the tap, keys leak through
+//!   * panic while holding it -> mutex poisoned, silent permanent pass-through
+//!   * blocked on lock/stdout -> run loop wedges, tap "enabled" but deaf
+//!
+//! So the rule here is: **the callback decides swallow-or-pass and nothing
+//! else.** It reads one atomic, pushes the event onto a channel, and returns.
+//! It never locks, never prints, never calls the AX API — so it cannot overrun,
+//! deadlock, or poison anything.
+//!
+//! Everything else happens on a single owning thread that processes messages
+//! serially. It holds all state by value (no mutex, therefore no contention and
+//! nothing to poison), runs the FSM, owns stdout, and spawns enumeration and
+//! clicks as detached work that reports back through the same channel.
+//!
+//! ```text
+//!   tap callback ──push──▶ [channel] ──▶ owner thread ──spawn──▶ walk / click
+//!   (main thread)                        • all state              (report back
+//!    reads ONE atomic ─▶ swallow/pass    • FSM + display           via channel)
+//! ```
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::OnceLock;
 
 use core_foundation_sys::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::runloop::{
@@ -18,7 +39,7 @@ use core_foundation_sys::runloop::{
     CFRunLoopSourceRef,
 };
 
-use crate::ax;
+use crate::ax::{self, Walk};
 use crate::controller::{Action, Controller, Target};
 use crate::dispatch;
 use crate::permissions;
@@ -50,7 +71,6 @@ const FLAG_ALT: u64 = 0x0008_0000;
 const FLAG_CMD: u64 = 0x0010_0000;
 const FLAG_CTRL: u64 = 0x0004_0000;
 
-// Virtual key codes we care about by identity rather than character.
 const VK_SPACE: i64 = 49;
 const VK_ESCAPE: i64 = 53;
 const VK_RETURN: i64 = 36;
@@ -87,27 +107,100 @@ extern "C" {
     ) -> CFRunLoopSourceRef;
 }
 
-// --- session state --------------------------------------------------------
+// --- the one thing the callback reads --------------------------------------
 
-/// What the tap is currently doing with keystrokes.
-enum Phase {
-    /// Pass everything through; watch only for the activation chord.
-    Ambient,
-    /// Activation accepted, enumeration running on a worker thread. Keys are
-    /// swallowed so nothing leaks into the app during the gap.
-    Arming,
-    /// Hint session live: swallow keys and feed them to the controller.
-    Hint(Box<Controller>),
-    /// Panic-suspended: pass everything through, ignore the activation chord.
-    Suspended,
+/// Pass keys through; swallow only the activation and panic chords.
+const CAP_AMBIENT: u8 = 0;
+/// A hint session owns the keyboard: swallow everything except ⌘/⌃ chords.
+const CAP_CAPTURING: u8 = 1;
+/// Panic-suspended: pass everything through except the panic chord itself.
+const CAP_SUSPENDED: u8 = 2;
+
+static CAPTURE: AtomicU8 = AtomicU8::new(CAP_AMBIENT);
+static TX: OnceLock<Sender<Msg>> = OnceLock::new();
+/// The tap's own port, so the callback can re-arm it. It cannot be passed as
+/// `user_info` because it does not exist until `CGEventTapCreate` returns.
+static TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A keystroke, reduced to plain data by the callback.
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    keycode: i64,
+    ch: Option<char>,
+    alt: bool,
+    cmd: bool,
+    ctrl: bool,
 }
 
-struct State {
-    phase: Phase,
-    tap: usize, // CFMachPortRef as an integer so State stays Send
+impl Key {
+    fn is_activation(&self) -> bool {
+        self.alt && !self.cmd && !self.ctrl && self.keycode == VK_SPACE
+    }
+    fn is_panic(&self) -> bool {
+        self.alt && !self.cmd && !self.ctrl && self.ch == Some('z')
+    }
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Everything the owner thread reacts to.
+enum Msg {
+    Key(Key),
+    /// An enumeration finished (or failed).
+    Walked(Box<Result<Walk, String>>),
+}
+
+// --- the callback: swallow-or-pass, nothing else ---------------------------
+
+extern "C" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    etype: CGEventType,
+    event: CGEventRef,
+    _user_info: *mut c_void,
+) -> CGEventRef {
+    // The OS hands us this when it has switched the tap off. Re-arm in place;
+    // it is a single cheap call.
+    if etype == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || etype == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let tap = TAP.load(Ordering::Relaxed);
+        if tap != 0 {
+            unsafe { CGEventTapEnable(tap as CFMachPortRef, true) };
+        }
+        return event;
+    }
+    if etype != K_CG_EVENT_KEY_DOWN {
+        return event;
+    }
+
+    let flags = unsafe { CGEventGetFlags(event) };
+    let key = Key {
+        keycode: unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) },
+        ch: unsafe { event_char(event) },
+        alt: flags & FLAG_ALT != 0,
+        cmd: flags & FLAG_CMD != 0,
+        ctrl: flags & FLAG_CTRL != 0,
+    };
+
+    // Decide first, from one atomic read — never from state we might block on.
+    let swallow = match CAPTURE.load(Ordering::Relaxed) {
+        CAP_SUSPENDED => key.is_panic(),
+        // ⌘/⌃ chords are never ours: the app gets them, and the owner thread
+        // will see the same key and leave the hint rather than eat a ⌘S.
+        CAP_CAPTURING => !(key.cmd || key.ctrl),
+        _ => key.is_activation() || key.is_panic(),
+    };
+
+    // Report it. A full or closed channel must never block the OS's pipeline,
+    // so this is deliberately best-effort.
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(Msg::Key(key));
+    }
+
+    if swallow {
+        std::ptr::null_mut()
+    } else {
+        event
+    }
+}
 
 /// Character for a key-down event, honouring the user's keyboard layout.
 unsafe fn event_char(event: CGEventRef) -> Option<char> {
@@ -120,73 +213,230 @@ unsafe fn event_char(event: CGEventRef) -> Option<char> {
     String::from_utf16_lossy(&buf[..len]).chars().next()
 }
 
-/// Enumerate on a worker thread, then hand the session back to the tap.
-///
-/// This MUST NOT run inside the tap callback: the OS disables an event tap
-/// whose callback overruns (~1 s), and while it is disabled every keystroke
-/// leaks through to the focused app. Enumerating a browser blew that budget.
-/// The callback now only flips to `Arming` (which swallows) and returns; this
-/// thread installs the real session when the walk finishes.
-fn spawn_hint_build() {
-    std::thread::spawn(|| {
-        let walk = match ax::walk_visible() {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("kestrel: could not read the screen: {e}");
-                reset_to_ambient();
-                return;
-            }
-        };
+// --- the owner thread: all state lives here --------------------------------
 
-        let total = walk.elements.len();
-        let targets: Vec<Target> = walk
-            .elements
-            .iter()
-            .filter(|e| is_hintable(&e.role))
-            .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-            .map(|e| Target {
-                name: e.name.as_deref().and_then(clean_label),
-                frame: e.frame,
-            })
-            .collect();
+enum Session {
+    Ambient,
+    /// Enumeration in flight. Keys typed meanwhile are buffered, not lost.
+    Arming { pending: Vec<Key> },
+    Hint(Box<Controller>),
+    Suspended,
+}
 
-        if targets.is_empty() {
-            eprintln!("kestrel: nothing hintable on screen ({total} elements walked).");
-            reset_to_ambient();
-            return;
-        }
+/// Restores pass-through if the owner thread ever dies. Without this a panic
+/// would leave `CAPTURE` stuck at `CAP_CAPTURING` and the keyboard swallowed.
+struct ReleaseKeyboardOnDrop;
 
-        let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
-        let controller = Controller::enter(targets);
+impl Drop for ReleaseKeyboardOnDrop {
+    fn drop(&mut self) {
+        CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+        eprintln!("\nkestrel: input thread stopped — keyboard released.");
+    }
+}
 
-        println!(
-            "\n── HINT: {app} ── {} targets ({total} elements, {} ms) ──",
-            controller.labels().len(),
-            walk.elapsed_ms
-        );
-        print_labels(&controller);
-        println!("  type a label · / search · Esc dismiss");
+fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let _guard = ReleaseKeyboardOnDrop;
+        let mut session = Session::Ambient;
 
-        if let Ok(mut g) = STATE.lock() {
-            if let Some(s) = g.as_mut() {
-                // Only take over if we are still arming — a panic key or Esc
-                // during the walk wins.
-                if matches!(s.phase, Phase::Arming) {
-                    s.phase = Phase::Hint(Box::new(controller));
-                }
-            }
+        while let Ok(msg) = rx.recv() {
+            session = match msg {
+                Msg::Key(key) => on_key(session, key, &tx),
+                Msg::Walked(result) => on_walked(session, *result),
+            };
         }
     });
 }
 
-fn reset_to_ambient() {
-    if let Ok(mut g) = STATE.lock() {
-        if let Some(s) = g.as_mut() {
-            if matches!(s.phase, Phase::Arming) {
-                s.phase = Phase::Ambient;
+fn on_key(session: Session, key: Key, tx: &Sender<Msg>) -> Session {
+    // Panic chord is handled the same way from every state.
+    if key.is_panic() {
+        return match session {
+            Session::Suspended => {
+                CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+                println!("\nkestrel: resumed.");
+                Session::Ambient
+            }
+            _ => {
+                CAPTURE.store(CAP_SUSPENDED, Ordering::Relaxed);
+                println!("\nkestrel: SUSPENDED (⌥Z to resume).");
+                Session::Suspended
+            }
+        };
+    }
+
+    match session {
+        Session::Suspended => Session::Suspended,
+
+        Session::Ambient => {
+            if key.is_activation() {
+                begin_arming(tx)
+            } else {
+                Session::Ambient
+            }
+        }
+
+        Session::Arming { mut pending } => {
+            if key.keycode == VK_ESCAPE {
+                CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+                println!("  (cancelled)");
+                return Session::Ambient;
+            }
+            if key.is_activation() {
+                return Session::Arming { pending }; // already on its way
+            }
+            pending.push(key);
+            Session::Arming { pending }
+        }
+
+        Session::Hint(mut controller) => {
+            // The app is getting this chord; step out of the way.
+            if key.cmd || key.ctrl {
+                CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+                println!();
+                return Session::Ambient;
+            }
+            if key.is_activation() {
+                return begin_arming(tx); // re-enumerate
+            }
+            match feed(&mut controller, key) {
+                Some(next) => next,
+                None => Session::Hint(controller),
             }
         }
     }
+}
+
+/// Apply one key to a live hint session. Returns `Some` if the session ended.
+fn feed(controller: &mut Controller, key: Key) -> Option<Session> {
+    let action = match key.keycode {
+        VK_ESCAPE => controller.on_escape(),
+        VK_RETURN => controller.on_enter(),
+        VK_DELETE => controller.on_backspace(),
+        _ => match key.ch {
+            Some(c) => controller.on_char(c),
+            None => Action::Nothing,
+        },
+    };
+
+    match action {
+        Action::Nothing => None,
+        Action::Redraw => {
+            // Keys are (correctly) reaching no app at all, so without this echo
+            // the session is blind.
+            print!("\r\x1b[2K  {}", controller.status_line());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            None
+        }
+        Action::Dismiss => {
+            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            println!("\n  (dismissed)");
+            Some(Session::Ambient)
+        }
+        Action::Activate { label, frame } => {
+            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            match frame {
+                Some(f) => {
+                    println!("\n  -> {label}");
+                    // Detached: posting synthetic events must never sit on this
+                    // thread while more keys are queued behind it.
+                    std::thread::spawn(move || {
+                        if let Err(e) = dispatch::click_frame(f) {
+                            eprintln!("  click failed: {e}");
+                        }
+                    });
+                }
+                None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
+            }
+            Some(Session::Ambient)
+        }
+    }
+}
+
+/// Take the keyboard and kick off enumeration on a detached thread.
+fn begin_arming(tx: &Sender<Msg>) -> Session {
+    CAPTURE.store(CAP_CAPTURING, Ordering::Relaxed);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Msg::Walked(Box::new(ax::walk_visible())));
+    });
+    Session::Arming { pending: Vec::new() }
+}
+
+fn on_walked(session: Session, result: Result<Walk, String>) -> Session {
+    // A cancel or panic-suspend may have overtaken the walk.
+    let Session::Arming { pending } = session else {
+        return session;
+    };
+
+    let walk = match result {
+        Ok(w) => w,
+        Err(e) => {
+            CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+            println!("\nkestrel: could not read the screen: {e}");
+            return Session::Ambient;
+        }
+    };
+
+    let total = walk.elements.len();
+    let targets: Vec<Target> = walk
+        .elements
+        .iter()
+        .filter(|e| is_hintable(&e.role))
+        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
+        .map(|e| Target { name: e.name.as_deref().and_then(clean_label), frame: e.frame })
+        .collect();
+
+    if targets.is_empty() {
+        CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
+        println!("\nkestrel: nothing hintable on screen ({total} elements walked).");
+        return Session::Ambient;
+    }
+
+    let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
+    let mut controller = Controller::enter(targets);
+
+    println!(
+        "\n── HINT: {app} ── {} targets ({total} elements, {} ms) ──",
+        controller.labels().len(),
+        walk.elapsed_ms
+    );
+    print_labels(&controller);
+    println!("  type a label · / search · Esc dismiss");
+
+    // Replay anything typed while we were enumerating.
+    for key in pending {
+        if let Some(next) = feed(&mut controller, key) {
+            return next;
+        }
+    }
+    Session::Hint(Box::new(controller))
+}
+
+// --- presentation ----------------------------------------------------------
+
+/// Roles worth putting a hint on. Deliberately narrower than the probe's
+/// `ACTIONABLE_ROLES`: containers are navigable but hinting every table row is
+/// noise for a first pass.
+fn is_hintable(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXTextField"
+            | "AXTextArea"
+            | "AXPopUpButton"
+            | "AXComboBox"
+            | "AXMenuButton"
+            | "AXTabButton"
+            | "AXDisclosureTriangle"
+            | "AXSegmentedControl"
+            | "AXToolbarButton"
+            | "AXSlider"
+            | "AXMenuBarItem"
+    )
 }
 
 /// How many labels to dump before telling the user to search instead. A full
@@ -232,9 +482,6 @@ const MAX_LABEL_WORDS: usize = 6;
 /// them lets the element fall back to a synthetic code, which is honest.
 fn clean_label(raw: &str) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    // Keep the part before a comma/semicolon/colon — "Extensions (⇧⌘X) - 3
-    // available" style names carry their identity up front.
     let head = match collapsed.find([',', ';', ':']) {
         Some(i) if i >= 2 => &collapsed[..i],
         _ => &collapsed[..],
@@ -247,198 +494,21 @@ fn clean_label(raw: &str) -> Option<String> {
     Some(head.to_string())
 }
 
-/// Roles worth putting a hint on. Deliberately narrower than the probe's
-/// `ACTIONABLE_ROLES`: containers are navigable but hinting every table row is
-/// noise for a first pass.
-fn is_hintable(role: &str) -> bool {
-    matches!(
-        role,
-        "AXButton"
-            | "AXLink"
-            | "AXCheckBox"
-            | "AXRadioButton"
-            | "AXTextField"
-            | "AXTextArea"
-            | "AXPopUpButton"
-            | "AXComboBox"
-            | "AXMenuButton"
-            | "AXTabButton"
-            | "AXDisclosureTriangle"
-            | "AXSegmentedControl"
-            | "AXToolbarButton"
-            | "AXSlider"
-            | "AXMenuBarItem"
-    )
-}
+// --- setup -----------------------------------------------------------------
 
-/// Carry out what the controller decided. Returns true if the hint session is
-/// over.
-/// Carry out what the controller decided. Returns true if the hint session is
-/// over.
-///
-/// Anything with side effects is moved off the tap callback: posting three
-/// synthetic events synchronously inside it overran the OS's callback budget,
-/// which got the tap disabled — the "first action worked, second was never
-/// received" failure.
-fn apply(action: Action) -> bool {
-    match action {
-        Action::Nothing | Action::Redraw => false,
-        Action::Dismiss => {
-            println!("\n  (dismissed)");
-            true
-        }
-        Action::Activate { label, frame } => {
-            std::thread::spawn(move || match frame {
-                Some(f) => {
-                    if let Err(e) = dispatch::click_frame(f) {
-                        eprintln!("\n  click failed: {e}");
-                    } else {
-                        println!("\n  -> clicked \"{label}\"  (⌥Space for more)");
-                    }
-                }
-                None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
-            });
-            true
-        }
-    }
-}
-
-/// Keep the tap alive.
-///
-/// macOS disables an event tap whose callback overruns, and (depending on the
-/// cause) we are not always handed a `TapDisabled` event to react to. Without
-/// this the tap goes permanently deaf after one slow callback and the app just
-/// stops responding to ⌥Space. Polling `CGEventTapIsEnabled` is the standard
-/// remedy.
+/// Re-arm the tap if the OS switches it off without telling us. Cheap, and the
+/// only remaining way the tap can go quiet now that the callback cannot block.
 fn spawn_tap_watchdog(tap_addr: usize) {
     std::thread::spawn(move || {
         let tap = tap_addr as CFMachPortRef;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let enabled = unsafe { CGEventTapIsEnabled(tap) };
-            if !enabled {
+            if !unsafe { CGEventTapIsEnabled(tap) } {
                 unsafe { CGEventTapEnable(tap, true) };
                 eprintln!("kestrel: event tap had been disabled by the OS — re-armed.");
             }
         }
     });
-}
-
-extern "C" fn tap_callback(
-    _proxy: CGEventTapProxy,
-    etype: CGEventType,
-    event: CGEventRef,
-    _user_info: *mut c_void,
-) -> CGEventRef {
-    // The OS disables a tap that is too slow, or when the user takes over.
-    // Re-arm it rather than silently going deaf.
-    if etype == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || etype == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-    {
-        if let Ok(guard) = STATE.lock() {
-            if let Some(state) = guard.as_ref() {
-                unsafe { CGEventTapEnable(state.tap as CFMachPortRef, true) };
-            }
-        }
-        return event;
-    }
-
-    if etype != K_CG_EVENT_KEY_DOWN {
-        return event;
-    }
-
-    let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-    let flags = unsafe { CGEventGetFlags(event) };
-    let alt = flags & FLAG_ALT != 0;
-    let cmd = flags & FLAG_CMD != 0;
-    let ctrl = flags & FLAG_CTRL != 0;
-
-    let Ok(mut guard) = STATE.lock() else {
-        return event;
-    };
-    let Some(state) = guard.as_mut() else {
-        return event;
-    };
-
-    // Panic key (⌥Z): toggle full suspension from any phase. Always swallowed.
-    if alt && !cmd && !ctrl && unsafe { event_char(event) } == Some('z') {
-        state.phase = match state.phase {
-            Phase::Suspended => {
-                println!("kestrel: resumed.");
-                Phase::Ambient
-            }
-            _ => {
-                println!("kestrel: SUSPENDED (⌥Z to resume).");
-                Phase::Suspended
-            }
-        };
-        return std::ptr::null_mut();
-    }
-
-    match &mut state.phase {
-        Phase::Suspended => event,
-
-        Phase::Ambient => {
-            // Activation chord: ⌥Space. Everything else passes through untouched.
-            if alt && !cmd && !ctrl && keycode == VK_SPACE {
-                state.phase = Phase::Arming;
-                drop(guard);
-                spawn_hint_build(); // never enumerate on this thread
-                return std::ptr::null_mut();
-            }
-            event
-        }
-
-        // Enumeration in flight. Swallow so nothing leaks into the app, but let
-        // Esc abort.
-        Phase::Arming => {
-            if keycode == VK_ESCAPE {
-                state.phase = Phase::Ambient;
-                println!("  (cancelled)");
-            }
-            std::ptr::null_mut()
-        }
-
-        Phase::Hint(controller) => {
-            // Command chords are never ours — let the app have them and bail out
-            // of the hint rather than eating a ⌘S.
-            if cmd || ctrl {
-                state.phase = Phase::Ambient;
-                return event;
-            }
-
-            // ⌥Space again: re-enumerate rather than typing a space.
-            if alt && keycode == VK_SPACE {
-                state.phase = Phase::Arming;
-                drop(guard);
-                spawn_hint_build();
-                return std::ptr::null_mut();
-            }
-
-            let action = match keycode {
-                VK_ESCAPE => controller.on_escape(),
-                VK_RETURN => controller.on_enter(),
-                VK_DELETE => controller.on_backspace(),
-                _ => match unsafe { event_char(event) } {
-                    Some(c) => controller.on_char(c),
-                    None => Action::Nothing,
-                },
-            };
-
-            // Echo what the user has typed — without this the session is blind,
-            // because the keys are (correctly) never reaching any app.
-            if matches!(action, Action::Redraw) {
-                let line = controller.status_line();
-                print!("\r\x1b[2K  {line}");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-            }
-
-            if apply(action) {
-                state.phase = Phase::Ambient;
-            }
-            std::ptr::null_mut() // swallow: we are in a mode
-        }
-    }
 }
 
 /// Install the tap and run the loop. Never returns under normal use.
@@ -452,6 +522,10 @@ pub fn run() -> Result<(), String> {
              until the app holding it releases it (often a password field).\n"
         );
     }
+
+    let (tx, rx) = channel();
+    TX.set(tx.clone()).map_err(|_| "input channel already initialised")?;
+    spawn_owner(rx, tx);
 
     let mask: u64 = 1 << K_CG_EVENT_KEY_DOWN;
     let tap = unsafe {
@@ -472,7 +546,7 @@ pub fn run() -> Result<(), String> {
         );
     }
 
-    *STATE.lock().unwrap() = Some(State { phase: Phase::Ambient, tap: tap as usize });
+    TAP.store(tap as usize, Ordering::Relaxed);
 
     unsafe {
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
@@ -536,5 +610,24 @@ mod tests {
     fn truncate_keeps_short_strings_and_ellipsises_long_ones() {
         assert_eq!(truncate("Send", 20), "Send");
         assert_eq!(truncate("Toggle Secondary Side Bar", 10), "Toggle Se…");
+    }
+
+    fn key(keycode: i64, ch: Option<char>, alt: bool) -> Key {
+        Key { keycode, ch, alt, cmd: false, ctrl: false }
+    }
+
+    #[test]
+    fn activation_chord_is_option_space_only() {
+        assert!(key(VK_SPACE, Some(' '), true).is_activation());
+        assert!(!key(VK_SPACE, Some(' '), false).is_activation());
+        assert!(!key(VK_ESCAPE, None, true).is_activation());
+        let cmd_space = Key { keycode: VK_SPACE, ch: None, alt: true, cmd: true, ctrl: false };
+        assert!(!cmd_space.is_activation(), "⌘⌥Space belongs to the app");
+    }
+
+    #[test]
+    fn panic_chord_is_option_z() {
+        assert!(key(6, Some('z'), true).is_panic());
+        assert!(!key(6, Some('z'), false).is_panic());
     }
 }
