@@ -29,8 +29,11 @@ fn focus_countdown(secs: u64) {
     eprintln!("go");
 }
 
-/// Roles a user actually targets — the population R12 cares about. A `Group`
-/// with no name is noise; a `Button` with no name is a coverage failure.
+/// Roles a user actually targets by name — the population R12 gates on. A
+/// `Button` with no name is a real coverage failure. Deliberately excludes
+/// container roles (`AXRow`, `AXCell`, `AXGroup`): those are navigable but their
+/// label is composed from descendants, so counting them as unnamed controls
+/// distorts the number for list-heavy apps (Mail, Finder).
 const ACTIONABLE_ROLES: &[&str] = &[
     "AXButton",
     "AXLink",
@@ -51,9 +54,10 @@ const ACTIONABLE_ROLES: &[&str] = &[
     "AXStepper",
     "AXSegmentedControl",
     "AXToolbarButton",
-    "AXCell",
-    "AXRow",
 ];
+
+/// Container roles reported separately — navigable, but labelled compositionally.
+const CONTAINER_ROLES: &[&str] = &["AXRow", "AXCell", "AXOutline", "AXList", "AXTable"];
 
 fn is_actionable(role: &str) -> bool {
     ACTIONABLE_ROLES.contains(&role)
@@ -111,21 +115,32 @@ pub fn run(delay_secs: u64) {
         .clone()
         .unwrap_or_else(|| format!("pid {}", walk.pid));
 
+    let all: &[AxElement] = &walk.elements;
+    let per_el_us = if all.is_empty() {
+        0
+    } else {
+        (walk.elapsed_ms * 1000) as usize / all.len()
+    };
+
     println!("kestrel-macos probe — R1/R12 measurement\n");
     println!("target:            {target}  (pid {})", walk.pid);
     println!(
-        "walk:              {} elements, depth <= {}, {} ms{}",
-        walk.elements.len(),
+        "walk:              {} elements, depth <= {}, {} ms ({} us/element){}",
+        all.len(),
         walk.max_depth,
         walk.elapsed_ms,
-        if walk.truncated { " (TRUNCATED at safety cap)" } else { "" }
+        per_el_us,
+        if walk.truncated {
+            "  *** HIT 12s CAP — tree is larger and/or the AX server is slow ***"
+        } else {
+            ""
+        }
     );
     println!(
         "AXManualAccessibility: {}",
         ax::ax_error_str(walk.manual_ax_result)
     );
 
-    let all: &[AxElement] = &walk.elements;
     let named_all = all.iter().filter(|e| e.name.is_some()).count();
 
     let actionable: Vec<&AxElement> = all.iter().filter(|e| is_actionable(&e.role)).collect();
@@ -158,6 +173,20 @@ pub fn run(delay_secs: u64) {
     );
     let deepest_actionable = actionable.iter().map(|e| e.depth).max().unwrap_or(0);
     println!("  deepest actionable element at tree depth {deepest_actionable}");
+
+    // Container roles: reported, not gated. High unnamed counts here just mean
+    // the app uses tables/outlines whose labels live on child text elements —
+    // a task-2 enhancement (compose name from descendant AXStaticText), not an
+    // R12 failure.
+    let containers: Vec<&AxElement> =
+        all.iter().filter(|e| CONTAINER_ROLES.contains(&e.role.as_str())).collect();
+    if !containers.is_empty() {
+        let named_containers = containers.iter().filter(|e| e.name.is_some()).count();
+        println!(
+            "  containers (rows/cells/lists): {named_containers} / {} named — not gated",
+            containers.len()
+        );
+    }
 
     // Where the names come from — a tree that only names via AXValue behaves
     // very differently from one with real AXTitles.

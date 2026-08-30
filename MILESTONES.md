@@ -62,9 +62,16 @@ Exit: a human can hotkey-activate, see hints over a native app, type a label, an
 - **R1: PASS** — the Electron content tree *is* reachable once the private attribute is set. The PRD's headline risk (§14 R1) survives, at least for VS Code.
 - **R12: PASS** — 98.5% name coverage over on-screen actionable elements (262/266). Name sources well spread (AXTitle 444 / AXDescription 407 / AXValue 350).
 
-Remaining autonomous-buildable work is **task 3** (hotkey — needs a `CFRunLoop`) and **task 4** (overlay `NSWindow` — needs `objc2` + visual QA).
+**Second data point — Mail.app (native AppKit):**
+- 1865 elements, depth 10, **hit the 12s walk cap** — ~6,500 µs/element vs VS Code's ~100 µs/element. Mail's AX server is ~60× slower per cross-process call.
+- **M0 latency finding L-1:** naive one-attribute-at-a-time enumeration is unusable for slow-AX apps. Fix = batch per-element reads with `AXUIElementCopyMultipleAttributeValues` (the AX equivalent of Windows `CacheRequest`, PRD §11.3). Should cut Mail's walk ~5–8×. **Not yet done.**
+- R12 as first measured (13%) was a metric artifact — `AXRow`/`AXCell` (460 of 494 "actionable") counted as unnamed controls. Fixed: container roles are now reported separately, not gated. Re-probe pending.
 
-**Next human step:** probe the rest of the top-30 (Slack, Chrome, Xcode, Notes/Finder as native baselines, a JetBrains IDE, Terminal). Each: focus the app, `./target/debug/kestrel-macos probe`. Paste results back. Watch for `AXManualAccessibility: kAXErrorAttributeUnsupported` + an `R1 verdict: WEAK` — that's an app where the Electron unlock fails.
+**Probe hardening done this session:** worker-thread walk with a 20s hard timeout + 12s soft wall-clock deadline (a wedged AX call can no longer hang the probe); 5× retry on frontmost-app resolution; `AXRow`/`AXCell`/`AXList` moved out of the R12 gate population; per-element µs reported; `AXManualAccessibility` wording no longer says "Electron" for native apps.
+
+Remaining autonomous-buildable work: **L-1 batching** (above), **task 3** (hotkey — needs a `CFRunLoop`), **task 4** (overlay `NSWindow` — needs `objc2` + visual QA).
+
+**Next human step:** re-probe Mail (metric fixed), then Slack, Chrome, Xcode, Finder, a JetBrains IDE, Terminal. Each: focus the app, `./target/debug/kestrel-macos probe`, paste the `walk:` / `AXManualAccessibility:` / `--- verdicts ---` lines. Flag any `*** HIT 12s CAP ***` (latency) or `R1 verdict: WEAK` (tree not exposed).
 
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 

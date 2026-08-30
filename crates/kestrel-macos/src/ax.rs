@@ -433,7 +433,7 @@ pub fn walk_frontmost() -> Result<Walk, String> {
 pub fn ax_error_str(err: AXError) -> &'static str {
     match err {
         0 => "success",
-        -25205 => "kAXErrorAttributeUnsupported (Electron content tree unavailable)",
+        -25205 => "kAXErrorAttributeUnsupported (no manual-AX switch — normal for native apps)",
         -25204 => "kAXErrorCannotComplete",
         -25201 => "kAXErrorIllegalArgument",
         -25202 => "kAXErrorInvalidUIElement",
