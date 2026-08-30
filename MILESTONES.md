@@ -64,7 +64,9 @@ Exit: a human can hotkey-activate, see hints over a native app, type a label, an
 - **R12: PASS** — 98.5% name coverage over on-screen actionable elements (262/266). Name sources well spread (AXTitle 444 / AXDescription 407 / AXValue 350).
 
 **Second data point — Mail.app (native AppKit):**
-- 1865 elements, depth 10, **hit the 12s walk cap** — ~6,500 µs/element vs VS Code's ~100 µs/element. Mail's AX server is ~60× slower per cross-process call.
+- First attempt: 1865 elements, depth 10, **hit the 12s walk cap** — ~6,500 µs/element vs VS Code's ~100 µs/element. Mail's AX server is ~60× slower per cross-process call.
+- After two-phase + off-screen pruning + `AXVisibleRows`: **288 elements in 95 ms**, `AXRow` down from 2318 → 41, and the pass now reaches real controls (39 buttons, 11 text fields, menu bar). **R12: PASS at 86.2%** (50/58 on-screen actionable).
+- **Root cause, finding L-2:** Mail publishes its whole message list (~2300 `AXRow`) as children in tree order. A naive walk spends its entire budget on virtualised, off-screen rows. Two mitigations shipped: prune by frame-vs-window intersection *before* recording, and prefer `AXVisibleRows`/`AXVisibleChildren` when a container exposes them. **This generalises** — any table/outline-heavy native app (Finder, Xcode, Numbers) would have hit it.
 - **M0 latency finding L-1:** naive one-attribute-at-a-time enumeration is unusable for slow-AX apps. Two mitigations: (a) **two-phase enumeration — DONE** (task 2b): a newly-focused window is interactive in ~20 ms for VS Code / ≤1.5 s worst case, with the full index built in the background. (b) still worth doing: batch per-element reads with `AXUIElementCopyMultipleAttributeValues` (the AX equivalent of Windows `CacheRequest`, PRD §11.3) to speed the background pass ~5–8×.
 - R12 as first measured (13%) was a metric artifact — `AXRow`/`AXCell` (460 of 494 "actionable") counted as unnamed controls. Fixed: container roles are now reported separately, not gated. Re-probe pending.
 
@@ -72,7 +74,14 @@ Exit: a human can hotkey-activate, see hints over a native app, type a label, an
 
 Remaining autonomous-buildable work: **L-1 batching** (above), **task 3** (hotkey — needs a `CFRunLoop`), **task 4** (overlay `NSWindow` — needs `objc2` + visual QA).
 
-**Next human step:** re-probe Mail (metric fixed), then Slack, Chrome, Xcode, Finder, a JetBrains IDE, Terminal. Each: focus the app, `./target/debug/kestrel-macos probe`, paste the `walk:` / `AXManualAccessibility:` / `--- verdicts ---` lines. Flag any `*** HIT 12s CAP ***` (latency) or `R1 verdict: WEAK` (tree not exposed).
+**R1/R12 scoreboard so far** (phase-1 / on-screen-actionable coverage):
+
+| App | Kind | Phase 1 | R1 | R12 |
+|---|---|---|---|---|
+| VS Code | Electron | 150 elem, 22 ms | PASS (needs `AXManualAccessibility`) | PASS 97.6% (phase 2) |
+| Mail | native AppKit | 288 elem, 95 ms | PASS | PASS 86.2% |
+
+**Next human step:** probe Slack, Chrome, Xcode, Finder, a JetBrains IDE, Terminal. Each: focus the app, `./target/debug/kestrel-macos probe`, paste the `walk:` / `AXManualAccessibility:` / `--- verdicts ---` lines. Flag any `*** TRUNCATED ***` (latency) or `R1 verdict: WEAK` (tree not exposed). Note: probe's background deepening no longer cancels on focus loss (you have to look at the terminal to read it); the real HINT flow passes `cancel_on_focus_loss: true`.
 
 ## Milestone 0 — Spikes (PRD §15 M0) — BLOCKED (requires hardware/human)
 

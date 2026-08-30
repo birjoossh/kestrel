@@ -521,12 +521,18 @@ pub enum DeepenMsg {
 }
 
 /// Phase 2: keep walking `pid`'s full tree on a background thread, reporting
-/// progress. Stops early (sending `Cancelled`) as soon as `pid` is no longer the
-/// frontmost app — so we never spend effort indexing a window the user left.
-pub fn spawn_deepen(pid: i32) -> std::sync::mpsc::Receiver<DeepenMsg> {
+/// progress.
+///
+/// With `cancel_on_focus_loss` (the real HINT-mode behaviour) it stops early,
+/// sending `Cancelled`, as soon as `pid` is no longer the frontmost app — so we
+/// never spend effort indexing a window the user left. Measurement runs pass
+/// `false`, because reading a terminal necessarily takes focus away from the
+/// app being measured.
+pub fn spawn_deepen(pid: i32, cancel_on_focus_loss: bool) -> std::sync::mpsc::Receiver<DeepenMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let still_focused = || unsafe { frontmost_owner_pid() == Some(pid) };
+        let still_focused =
+            move || !cancel_on_focus_loss || unsafe { frontmost_owner_pid() == Some(pid) };
         let result = unsafe {
             deepen_inner(pid, &tx, &still_focused)
         };

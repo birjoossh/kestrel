@@ -123,9 +123,10 @@ pub fn run(delay_secs: u64) {
         return;
     }
 
-    // Phase 2: keep indexing in the background; stop if the user leaves.
-    println!("--- background deepening (stops if you switch away from the window) ---");
-    let rx = ax::spawn_deepen(pid);
+    // Phase 2: keep indexing in the background. Measurement mode does NOT cancel
+    // on focus loss — reading this output necessarily takes focus off the app.
+    println!("--- background deepening ---");
+    let rx = ax::spawn_deepen(pid, false);
     let wait = Duration::from_secs(ax::WALK_HARD_TIMEOUT_SECS + 2);
     loop {
         match rx.recv_timeout(wait) {
