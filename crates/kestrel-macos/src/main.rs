@@ -13,6 +13,10 @@
 #[cfg(target_os = "macos")]
 mod ax;
 #[cfg(target_os = "macos")]
+mod controller;
+#[cfg(target_os = "macos")]
+mod dispatch;
+#[cfg(target_os = "macos")]
 mod permissions;
 #[cfg(target_os = "macos")]
 mod probe;
@@ -30,9 +34,10 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn macos_main() {
-    let arg = std::env::args().nth(1);
-    match arg.as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("probe") => probe::run(),
+        Some("click") => cmd_click(&args[1..]),
         Some("-h") | Some("--help") => help(),
         None => banner(),
         Some(other) => {
@@ -43,16 +48,39 @@ fn macos_main() {
     }
 }
 
+/// `kestrel-macos click <x> <y>` — post a synthetic left-click at a screen
+/// point. A manual harness for task 6 until the overlay (task 4) drives it.
+#[cfg(target_os = "macos")]
+fn cmd_click(rest: &[String]) {
+    let (x, y) = match (rest.first().and_then(|s| s.parse().ok()), rest.get(1).and_then(|s| s.parse().ok())) {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            eprintln!("usage: kestrel-macos click <x> <y>");
+            std::process::exit(2);
+        }
+    };
+    if !permissions::require_accessibility() {
+        std::process::exit(1);
+    }
+    match dispatch::click_at(x, y) {
+        Ok(()) => println!("posted left-click at ({x}, {y})"),
+        Err(e) => {
+            eprintln!("click failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn help() {
     println!(
         "kestrel-macos {}\n\n\
          USAGE:\n  \
-         kestrel-macos            print status\n  \
-         kestrel-macos probe      enumerate the frontmost app's UI and report\n  \
-         \
-         name coverage (R12) + whether the AX bridge is live (R1)\n\n\
-         `probe` needs Accessibility permission. On first run macOS prompts;\n\
+         kestrel-macos               print status\n  \
+         kestrel-macos probe         enumerate the frontmost app's UI and report\n                             \
+         name coverage (R12) + whether the AX bridge is live (R1)\n  \
+         kestrel-macos click <x> <y> post a synthetic left-click at a screen point\n\n\
+         All commands need Accessibility permission. On first run macOS prompts;\n\
          grant it in System Settings > Privacy & Security > Accessibility, then\n\
          re-run.",
         env!("CARGO_PKG_VERSION")
