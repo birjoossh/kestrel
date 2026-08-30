@@ -100,6 +100,37 @@ impl Controller {
         self.search.as_ref().map(|s| s.matches.as_slice()).unwrap_or(&[])
     }
 
+    /// One-line view of what the user has typed and where it points — the
+    /// search status line of PRD §7.4 (`3/12`), used by the terminal echo now
+    /// and by the overlay later.
+    pub fn status_line(&self) -> String {
+        match (&self.input_mode, &self.search) {
+            (InputMode::Search, Some(s)) => {
+                let total = s.matches.len();
+                let pos = s.current.map(|c| c + 1).unwrap_or(0);
+                let target = s
+                    .current
+                    .and_then(|c| s.matches.get(c))
+                    .and_then(|&i| self.labels.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("—");
+                format!("/{}  {pos}/{total}  {target}", self.buffer)
+            }
+            (InputMode::Search, None) => format!("/{}", self.buffer),
+            (InputMode::Label, _) if self.buffer.is_empty() => String::new(),
+            (InputMode::Label, _) => {
+                let hits: Vec<&str> = self
+                    .labels
+                    .iter()
+                    .filter(|l| l.starts_with(&self.buffer))
+                    .map(String::as_str)
+                    .take(6)
+                    .collect();
+                format!("{}  → {}", self.buffer, hits.join("  "))
+            }
+        }
+    }
+
     fn activate(&mut self, idx: usize) -> Action {
         let _ = self.fsm.dispatch(ModeEvent::TargetActedOn);
         Action::Activate {

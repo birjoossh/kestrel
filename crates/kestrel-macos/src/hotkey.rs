@@ -92,6 +92,9 @@ extern "C" {
 enum Phase {
     /// Pass everything through; watch only for the activation chord.
     Ambient,
+    /// Activation accepted, enumeration running on a worker thread. Keys are
+    /// swallowed so nothing leaks into the app during the gap.
+    Arming,
     /// Hint session live: swallow keys and feed them to the controller.
     Hint(Box<Controller>),
     /// Panic-suspended: pass everything through, ignore the activation chord.
@@ -116,48 +119,101 @@ unsafe fn event_char(event: CGEventRef) -> Option<char> {
     String::from_utf16_lossy(&buf[..len]).chars().next()
 }
 
-/// Build a hint session over what is currently on screen.
+/// Enumerate on a worker thread, then hand the session back to the tap.
 ///
-/// KNOWN LIMITATION: this runs synchronously inside the tap callback. Measured
-/// visible-pass times are 22 ms (VS Code) to 95 ms (Mail), comfortably inside
-/// the OS's tap timeout, but a pathologically slow app could trip it — we
-/// re-arm the tap when that happens, at the cost of a dropped keystroke. The
-/// proper fix is to enumerate off the callback thread and paint when ready;
-/// that lands with the overlay (task 4), which needs the same plumbing.
-fn begin_hint() -> Option<Controller> {
-    let walk = match ax::walk_visible() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("kestrel: could not read the screen: {e}");
-            return None;
+/// This MUST NOT run inside the tap callback: the OS disables an event tap
+/// whose callback overruns (~1 s), and while it is disabled every keystroke
+/// leaks through to the focused app. Enumerating a browser blew that budget.
+/// The callback now only flips to `Arming` (which swallows) and returns; this
+/// thread installs the real session when the walk finishes.
+fn spawn_hint_build() {
+    std::thread::spawn(|| {
+        let walk = match ax::walk_visible() {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("kestrel: could not read the screen: {e}");
+                reset_to_ambient();
+                return;
+            }
+        };
+
+        let total = walk.elements.len();
+        let targets: Vec<Target> = walk
+            .elements
+            .iter()
+            .filter(|e| is_hintable(&e.role))
+            .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
+            .map(|e| Target { name: e.name.as_deref().map(clean_label), frame: e.frame })
+            .collect();
+
+        if targets.is_empty() {
+            eprintln!("kestrel: nothing hintable on screen ({total} elements walked).");
+            reset_to_ambient();
+            return;
         }
-    };
 
-    let targets: Vec<Target> = walk
-        .elements
-        .iter()
-        .filter(|e| is_hintable(&e.role))
-        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-        .map(|e| Target { name: e.name.clone(), frame: e.frame })
-        .collect();
+        let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
+        let controller = Controller::enter(targets);
 
-    if targets.is_empty() {
-        eprintln!("kestrel: nothing hintable on screen.");
-        return None;
+        println!(
+            "\n── HINT: {app} ── {} targets ({total} elements, {} ms) ──",
+            controller.labels().len(),
+            walk.elapsed_ms
+        );
+        print_labels(&controller);
+        println!("  type a label · / search · Esc dismiss");
+
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(s) = g.as_mut() {
+                // Only take over if we are still arming — a panic key or Esc
+                // during the walk wins.
+                if matches!(s.phase, Phase::Arming) {
+                    s.phase = Phase::Hint(Box::new(controller));
+                }
+            }
+        }
+    });
+}
+
+fn reset_to_ambient() {
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(s) = g.as_mut() {
+            if matches!(s.phase, Phase::Arming) {
+                s.phase = Phase::Ambient;
+            }
+        }
     }
+}
 
-    let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
-    let controller = Controller::enter(targets);
-
-    println!("\n── HINT: {app} ── {} targets ──", controller.labels().len());
+fn print_labels(controller: &Controller) {
     for (i, label) in controller.labels().iter().enumerate() {
-        print!("  {label}");
-        if (i + 1) % 6 == 0 {
+        print!("  {:<22}", truncate(label, 20));
+        if (i + 1).is_multiple_of(4) {
             println!();
         }
     }
-    println!("\n  type a label · / to search · Esc to dismiss");
-    Some(controller)
+    if !controller.labels().len().is_multiple_of(4) {
+        println!();
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// AX names are sometimes whole sentences of help text ("this button also has an
+/// action to zoom the window"). Collapse whitespace and keep the leading phrase,
+/// which is the part a user would actually type.
+fn clean_label(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.find(&[',', ';', ':'][..]) {
+        Some(i) if i >= 2 => collapsed[..i].to_string(),
+        _ => collapsed,
+    }
 }
 
 /// Roles worth putting a hint on. Deliberately narrower than the probe's
@@ -188,22 +244,21 @@ fn is_hintable(role: &str) -> bool {
 /// over.
 fn apply(action: Action) -> bool {
     match action {
-        Action::Nothing => false,
-        Action::Redraw => false,
+        Action::Nothing | Action::Redraw => false,
         Action::Dismiss => {
-            println!("  (dismissed)");
+            println!("\n  (dismissed)");
             true
         }
         Action::Activate { label, frame } => {
             match frame {
                 Some(f) => {
                     if let Err(e) = dispatch::click_frame(f) {
-                        eprintln!("  click failed: {e}");
+                        eprintln!("\n  click failed: {e}");
                     } else {
-                        println!("  -> clicked \"{label}\"");
+                        println!("\n  -> clicked \"{label}\"");
                     }
                 }
-                None => println!("  -> \"{label}\" has no screen rectangle; nothing clicked"),
+                None => println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked"),
             }
             true
         }
@@ -267,18 +322,22 @@ extern "C" fn tap_callback(
         Phase::Ambient => {
             // Activation chord: ⌥Space. Everything else passes through untouched.
             if alt && !cmd && !ctrl && keycode == VK_SPACE {
+                state.phase = Phase::Arming;
                 drop(guard);
-                let started = begin_hint();
-                if let Ok(mut g) = STATE.lock() {
-                    if let Some(s) = g.as_mut() {
-                        if let Some(c) = started {
-                            s.phase = Phase::Hint(Box::new(c));
-                        }
-                    }
-                }
+                spawn_hint_build(); // never enumerate on this thread
                 return std::ptr::null_mut();
             }
             event
+        }
+
+        // Enumeration in flight. Swallow so nothing leaks into the app, but let
+        // Esc abort.
+        Phase::Arming => {
+            if keycode == VK_ESCAPE {
+                state.phase = Phase::Ambient;
+                println!("  (cancelled)");
+            }
+            std::ptr::null_mut()
         }
 
         Phase::Hint(controller) => {
@@ -298,6 +357,14 @@ extern "C" fn tap_callback(
                     None => Action::Nothing,
                 },
             };
+
+            // Echo what the user has typed — without this the session is blind,
+            // because the keys are (correctly) never reaching any app.
+            if matches!(action, Action::Redraw) {
+                let line = controller.status_line();
+                print!("\r\x1b[2K  {line}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
 
             if apply(action) {
                 state.phase = Phase::Ambient;

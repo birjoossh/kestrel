@@ -110,7 +110,9 @@ pub const WALK_HARD_TIMEOUT_SECS: u64 = 20;
 
 /// Phase 1 (visible pass) caps — enough to hint what's on screen, fast enough
 /// that a newly-focused app is interactive almost immediately (PRD §11.7).
-const VISIBLE_DEPTH: u32 = 16;
+/// Depth must clear Chromium/Electron content, which nests far deeper than
+/// native AppKit: Vivaldi's page controls sit well below depth 16.
+const VISIBLE_DEPTH: u32 = 32;
 const VISIBLE_MAX_ELEMENTS: usize = 2500;
 const VISIBLE_DEADLINE_MS: u64 = 1500;
 /// Margin (px) added around the focused window when deciding if an element is
@@ -476,7 +478,13 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     let mut pid: i32 = 0;
     AXUIElementGetPid(app.as_ref(), &mut pid);
     let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
+    // Chromium/Electron only build their content tree once this is set, and it
+    // is not instantaneous — without the settle we walk the menu bar and little
+    // else (observed on Vivaldi: 12 elements, all menu chrome).
     let manual_ax_result = enable_manual_accessibility(app.as_ref());
+    if manual_ax_result == kAXErrorSuccess {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 
     let win = focused_window_frame(app.as_ref());
 
