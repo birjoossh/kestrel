@@ -304,24 +304,38 @@ unsafe fn frontmost_owner_pid() -> Option<i32> {
     None
 }
 
-/// Get the frontmost application's AX element: try `AXFocusedApplication` on the
-/// system-wide element, then fall back to the CG window list.
-unsafe fn frontmost_app() -> Result<AxElem, String> {
-    let system_wide = AxElem::from_create(AXUIElementCreateSystemWide())
-        .ok_or("AXUIElementCreateSystemWide returned null")?;
+/// One attempt at resolving the frontmost application's AX element: try
+/// `AXFocusedApplication` on the system-wide element, then fall back to the CG
+/// window list.
+unsafe fn frontmost_app_once() -> Option<AxElem> {
+    let system_wide = AxElem::from_create(AXUIElementCreateSystemWide())?;
 
     if let Some(focused_val) = copy_attr(system_wide.as_ref(), kAXFocusedApplicationAttribute) {
-        if let Some(app) =
-            AxElem::from_borrowed(focused_val.as_CFTypeRef() as AXUIElementRef)
-        {
-            return Ok(app);
+        if let Some(app) = AxElem::from_borrowed(focused_val.as_CFTypeRef() as AXUIElementRef) {
+            return Some(app);
         }
     }
 
-    let pid = frontmost_owner_pid()
-        .ok_or("no AXFocusedApplication, and the CG window list has no frontmost window")?;
+    let pid = frontmost_owner_pid()?;
     AxElem::from_create(AXUIElementCreateApplication(pid))
-        .ok_or_else(|| format!("AXUIElementCreateApplication({pid}) returned null"))
+}
+
+/// Resolve the frontmost app, retrying briefly — both the focused-app attribute
+/// and the on-screen window list can come back empty for a moment right after a
+/// focus change (which is exactly when the probe runs).
+unsafe fn frontmost_app() -> Result<AxElem, String> {
+    for attempt in 0..5 {
+        if let Some(app) = frontmost_app_once() {
+            return Ok(app);
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    Err("could not resolve a frontmost application: AXFocusedApplication is \
+         empty and the CG window list has no layer-0 window (is anything \
+         actually focused?)"
+        .to_string())
 }
 
 /// Ask a Chromium/Electron app to build its full AX tree. Returns the `AXError`
