@@ -322,7 +322,14 @@ fn paint(controller: &Controller) {
             })
         })
         .collect();
-    overlay::show(labels);
+    let status = controller.status().map(|s| overlay::Status {
+        searching: s.searching,
+        query: s.query.to_string(),
+        position: s.position,
+        total: s.total,
+        target: s.target.map(str::to_string),
+    });
+    overlay::show(labels, status);
 }
 
 /// How long to let the interface react to a click before re-reading its tree.

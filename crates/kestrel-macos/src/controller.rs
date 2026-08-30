@@ -27,6 +27,19 @@ pub struct Target {
     pub name_is_visible: bool,
 }
 
+/// What the user has typed and what it currently points at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status<'a> {
+    /// True after `/`: the query is a substring search rather than a label.
+    pub searching: bool,
+    pub query: &'a str,
+    /// 1-based position among the matches, or 0 when there are none.
+    pub position: usize,
+    pub total: usize,
+    /// The label `Enter` would commit.
+    pub target: Option<&'a str>,
+}
+
 /// One hint as the overlay should draw it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hint<'a> {
@@ -162,6 +175,41 @@ impl Controller {
         }
     }
 
+    /// What the on-screen panel shows: the query so far and where it points.
+    /// `None` while nothing has been typed — there is nothing to say yet, and a
+    /// panel showing an empty query is just clutter.
+    pub fn status(&self) -> Option<Status<'_>> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let searching = self.input_mode == InputMode::Search;
+        let (position, total, target) = match &self.search {
+            Some(s) => (
+                s.current.map(|c| c + 1).unwrap_or(0),
+                s.matches.len(),
+                s.current
+                    .and_then(|c| s.matches.get(c))
+                    .and_then(|&i| self.labels.get(i))
+                    .map(String::as_str),
+            ),
+            None => {
+                // Label entry: the "matches" are the labels still reachable by
+                // extending what has been typed.
+                let hits: Vec<&String> = self
+                    .labels
+                    .iter()
+                    .filter(|l| l.starts_with(&self.buffer))
+                    .collect();
+                (
+                    if hits.is_empty() { 0 } else { 1 },
+                    hits.len(),
+                    hits.first().map(|s| s.as_str()),
+                )
+            }
+        };
+        Some(Status { searching, query: &self.buffer, position, total, target })
+    }
+
     /// One-line view of what the user has typed and where it points — the
     /// search status line of PRD §7.4 (`3/12`), used by the terminal echo now
     /// and by the overlay later.
@@ -195,6 +243,13 @@ impl Controller {
 
     fn activate(&mut self, idx: usize) -> Action {
         let _ = self.fsm.dispatch(ModeEvent::TargetActedOn);
+        // Clear the query as the action commits. The caller normally replaces
+        // this controller with a freshly enumerated one, but if that walk is
+        // slow or fails, a stale query must not sit in the panel describing a
+        // search that is already over.
+        self.buffer.clear();
+        self.search = None;
+        self.input_mode = InputMode::Label;
         Action::Activate {
             label: self.labels.get(idx).cloned().unwrap_or_default(),
             frame: self.targets.get(idx).and_then(|t| t.frame),
@@ -436,6 +491,50 @@ mod tests {
         c.on_char('/');
         c.on_char('2');
         assert_eq!(c.search_matches(), &[0]);
+    }
+
+    #[test]
+    fn the_panel_stays_hidden_until_something_is_typed() {
+        let c = Controller::enter(targets());
+        assert_eq!(c.status(), None, "an empty query has nothing to say");
+    }
+
+    #[test]
+    fn the_panel_reports_the_query_and_where_it_points() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        assert_eq!(c.status(), None, "the bare / prompt is still empty");
+        for ch in "edit".chars() {
+            c.on_char(ch);
+        }
+        let s = c.status().expect("a typed query has something to say");
+        assert!(s.searching);
+        assert_eq!(s.query, "edit");
+        assert_eq!((s.position, s.total), (1, 2));
+        assert_eq!(s.target, Some("Edit"));
+    }
+
+    #[test]
+    fn the_panel_clears_once_the_action_is_taken() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        for ch in "arch".chars() {
+            c.on_char(ch);
+        }
+        assert!(c.status().is_some());
+        assert!(matches!(c.on_enter(), Action::Activate { .. }));
+        // The session resets on commit, so the panel has nothing to show.
+        assert_eq!(c.status(), None);
+    }
+
+    #[test]
+    fn label_entry_reports_how_many_labels_are_still_reachable() {
+        let mut c = Controller::enter(targets());
+        c.on_char('E'); // "Edit", "Edit"
+        let s = c.status().expect("typing a label prefix says something");
+        assert!(!s.searching);
+        assert_eq!(s.query, "E");
+        assert_eq!(s.total, 2);
     }
 
     #[test]
