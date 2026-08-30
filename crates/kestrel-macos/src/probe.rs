@@ -95,6 +95,49 @@ fn print_hist(title: &str, rows: &[(String, usize)], limit: usize) {
     }
 }
 
+/// `probe dump` — one line per on-screen hintable element: what it is, what we
+/// think its name is, where that name came from, and whether it would get a
+/// badge. Guessing from screenshots does not scale; this is the ground truth.
+pub fn dump(delay_secs: u64) {
+    if !permissions::require_accessibility() {
+        std::process::exit(1);
+    }
+    focus_countdown(delay_secs);
+
+    let walk = match ax::walk_visible() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("could not read the screen: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("{:<4} {:<22} {:<8} {:<26} {:<9} SOURCE", "DEP", "ROLE", "BADGE?", "NAME", "FRAME");
+    for e in walk.elements.iter() {
+        let on_screen = matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0);
+        if !on_screen {
+            continue;
+        }
+        let (x, y, _, _) = e.frame.unwrap();
+        println!(
+            "{:<4} {:<22} {:<8} {:<26} {:<9} {}",
+            e.depth,
+            e.role,
+            if e.name_is_visible { "-" } else { "BADGE" },
+            e.name.as_deref().map(|n| truncate_dbg(n, 24)).unwrap_or_else(|| "<none>".into()),
+            format!("{},{}", x as i64, y as i64),
+            e.name_source.unwrap_or("<none>")
+        );
+    }
+}
+
+fn truncate_dbg(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
+}
+
 pub fn run(delay_secs: u64) {
     if !permissions::require_accessibility() {
         std::process::exit(1);
@@ -237,10 +280,7 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
 
     // How many on-screen actionable elements would get a badge painted over
     // them — the clutter number. Self-labelling controls should dominate.
-    let rendered = |src: Option<&str>| {
-        matches!(src, Some("AXTitle") | Some("AXValue") | Some(ax::STATIC_TEXT_SOURCE))
-    };
-    let badged = visible.iter().filter(|e| !rendered(e.name_source)).count();
+    let badged = visible.iter().filter(|e| !e.name_is_visible).count();
     println!(
         "  would be badged:     {badged:>6} / {:<6}  {:.1}%  (rest are self-labelling)",
         visible.len(),

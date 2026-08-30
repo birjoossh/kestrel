@@ -45,6 +45,10 @@ fn macos_main() {
             let delay = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
             probe::run(delay);
         }
+        Some("dump") => {
+            let delay = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+            probe::dump(delay);
+        }
         Some("run") => {
             if let Err(e) = hotkey::run() {
                 eprintln!("kestrel-macos: {e}");

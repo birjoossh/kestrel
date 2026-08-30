@@ -61,6 +61,10 @@ pub struct AxElement {
     pub name: Option<String>,
     /// Which attribute the name came from, for diagnostics.
     pub name_source: Option<&'static str>,
+    /// Whether the user can actually read this name on screen. Decided from
+    /// evidence — text inside the element, or a box big enough to hold it —
+    /// never from which attribute supplied it. See [`decide_name_visible`].
+    pub name_is_visible: bool,
     pub frame: Option<(f64, f64, f64, f64)>,
     pub depth: u32,
 }
@@ -451,7 +455,7 @@ unsafe fn visit_visible(
     let (name, name_source) = resolve_name(el);
     let had_own_name = name.is_some();
     let my_idx = out.len();
-    out.push(AxElement { role, name, name_source, frame, depth });
+    out.push(AxElement { role, name, name_source, frame, depth, name_is_visible: false });
 
     if depth >= depth_cap {
         *deferred += 1;
@@ -484,28 +488,7 @@ unsafe fn visit_visible(
         }
     }
 
-    // Decide whether this element's label is something the user can already
-    // read on screen, using the text actually inside it.
-    if let Some(text) = borrowed_static_text(out, my_idx) {
-        if !had_own_name {
-            // A row or cell usually carries no name of its own — the text the
-            // user reads lives in a descendant. Adopt it, so the element counts
-            // as self-labelling rather than falling through to a synthetic code
-            // and getting a badge printed over legible text.
-            out[my_idx].name = Some(text);
-            out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
-        } else if matches!(out[my_idx].name_source, Some("AXDescription") | Some("AXHelp")) {
-            // The element has an accessibility description *and* shows text.
-            // If they agree, the description is not hidden metadata — it is
-            // what is printed on screen (a status-bar item reading "UTF-8"),
-            // so it needs no badge either.
-            let name = out[my_idx].name.clone().unwrap_or_default();
-            if same_label(&name, &text) {
-                out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
-            }
-        }
-    }
-
+    resolve_label(out, my_idx, had_own_name);
     truncated
 }
 
@@ -514,31 +497,145 @@ unsafe fn visit_visible(
 /// element's own.
 pub const STATIC_TEXT_SOURCE: &str = "AXStaticText(descendant)";
 
+/// Once an element's subtree is in `out`, settle what its label is and whether
+/// the user can see it. Called from both walks so they cannot drift apart.
+fn resolve_label(out: &mut [AxElement], my_idx: usize, had_own_name: bool) {
+    if !had_own_name {
+        // A row or cell usually carries no name of its own — the text the user
+        // reads lives in a descendant. Adopt it, so the element counts as
+        // self-labelling rather than falling through to a synthetic code and
+        // getting a badge printed over legible text.
+        if let Some(text) = borrowed_static_text(out, my_idx) {
+            out[my_idx].name = Some(text);
+            out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
+        }
+    }
+    let shows_its_name = out[my_idx]
+        .name
+        .clone()
+        .is_some_and(|n| name_is_shown_inside(out, my_idx, &n));
+    out[my_idx].name_is_visible = decide_name_visible(&out[my_idx], shows_its_name);
+}
+
+/// Roles that draw their own title and have no text children to prove it:
+/// a menu item, a tab. Their name is on screen by construction.
+const SELF_DRAWN_ROLES: &[&str] = &[
+    "AXMenuItem",
+    "AXMenuBarItem",
+    "AXMenuButton",
+    "AXStaticText",
+    "AXTab",
+    "AXTabButton",
+];
+
+/// Rough width of a string in the system UI font, in points. Only needs to be
+/// good enough to tell "this box could hold that text" from "not a chance".
+fn approx_text_width(s: &str) -> f64 {
+    s.chars().count() as f64 * 6.0
+}
+
+/// Can the user read this element's name on screen?
+///
+/// Decided from evidence rather than from which attribute supplied the name.
+/// The attribute is not a reliable signal: Electron routes invisible tooltips
+/// through `AXTitle` (VS Code's 44px activity-bar icons claim titles like
+/// "Search (⇧⌘F)"), while a plain `AXDescription` is often exactly the text
+/// printed on a status-bar item. Trusting the attribute got both wrong at once.
+fn decide_name_visible(el: &AxElement, shows_its_name: bool) -> bool {
+    let Some(name) = el.name.as_deref() else {
+        return false;
+    };
+    // Text inside the element saying the same thing is proof.
+    if shows_its_name {
+        return true;
+    }
+    if SELF_DRAWN_ROLES.contains(&el.role.as_str()) {
+        return true;
+    }
+    // Otherwise the name is only on screen if the element is big enough to
+    // print it. An icon button is far too narrow for its own tooltip.
+    match el.frame {
+        Some((_, _, w, _)) => w >= approx_text_width(name),
+        None => false,
+    }
+}
+
 /// Do an accessibility name and some on-screen text refer to the same thing?
-/// Deliberately loose: apps routinely pad one or the other ("Send" vs "Send
-/// Message"), and the cost of a false match is one missing badge on a control
-/// the user can read anyway.
+///
+/// Loose enough for the padding apps routinely add ("Toggle Panel (⌘J)" shown
+/// as "Toggle Panel"), but the containment must be *substantial*. VS Code's
+/// activity-bar icons carry a badge-count glyph inside them, so a bare
+/// `contains` let the "4" in a notification badge prove that
+/// "Source Control (⌃⇧G) - 4" was written on screen. It is not.
 fn same_label(name: &str, text: &str) -> bool {
+    /// Below this, a fragment is a counter or a punctuation mark, not a label.
+    const MIN_FRAGMENT: usize = 4;
+
     let a = name.trim().to_lowercase();
     let b = text.trim().to_lowercase();
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    a == b || a.contains(&b) || b.contains(&a)
+    if a == b {
+        return true;
+    }
+    // The two directions are not equivalent. If the on-screen text contains the
+    // whole name, the name is on screen — settled, whatever else it says. But
+    // if the *name* merely contains the text, that text may be a fragment, so
+    // it has to be a substantial one.
+    if b.contains(a.as_str()) {
+        return true;
+    }
+    a.contains(b.as_str()) && b.chars().count() >= MIN_FRAGMENT && b.len() * 2 >= a.len()
 }
 
-/// The first readable static text inside the subtree rooted at `idx`, if the
-/// subtree is small enough that the text plausibly *is* this element's label.
-/// A deep container's first text is not its name, so only shallow lookups count.
-fn borrowed_static_text(out: &[AxElement], idx: usize) -> Option<String> {
-    const MAX_LOOKAHEAD: usize = 12;
+/// How far below an element its own label can plausibly live. Beyond this the
+/// text belongs to something nested inside, not to this element.
+const MAX_DEPTH_BELOW: u32 = 6;
+/// Backstop so a huge subtree cannot make the scan quadratic.
+const MAX_SUBTREE_SCAN: usize = 96;
+
+/// Every readable static text inside the subtree rooted at `idx`.
+///
+/// Bounded by *depth*, not element count: Electron stacks several frameless
+/// wrapper groups between a row and the text inside it.
+fn subtree_texts(out: &[AxElement], idx: usize) -> impl Iterator<Item = &str> {
     let parent_depth = out[idx].depth;
     out.iter()
         .skip(idx + 1)
-        .take(MAX_LOOKAHEAD)
-        .take_while(|e| e.depth > parent_depth)
-        .find(|e| e.role == "AXStaticText" && e.name.is_some())
-        .and_then(|e| e.name.clone())
+        .take(MAX_SUBTREE_SCAN)
+        .take_while(move |e| e.depth > parent_depth)
+        .filter(move |e| e.depth <= parent_depth + MAX_DEPTH_BELOW)
+        .filter(|e| e.role == "AXStaticText")
+        .filter_map(|e| e.name.as_deref())
+}
+
+/// Is this string something a person could read and type?
+///
+/// Icon fonts publish their glyphs as static text — VS Code's file-type icons
+/// are single private-use-area codepoints. Those are the *first* text inside an
+/// Explorer row, so taking the first text blindly labelled every file with its
+/// icon and left the filename badged on top of itself.
+fn is_readable_text(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphanumeric()) && !s.chars().all(is_private_use)
+}
+
+fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF_0000..=0xF_FFFD | 0x10_0000..=0x10_FFFD)
+}
+
+/// The first readable text inside the subtree — the element's label when it
+/// claims none of its own.
+fn borrowed_static_text(out: &[AxElement], idx: usize) -> Option<String> {
+    subtree_texts(out, idx)
+        .find(|t| is_readable_text(t))
+        .map(str::to_string)
+}
+
+/// Does some text inside this element say what its accessibility name says?
+/// If so the name is printed on screen, not hidden metadata.
+fn name_is_shown_inside(out: &[AxElement], idx: usize, name: &str) -> bool {
+    subtree_texts(out, idx).any(|t| is_readable_text(t) && same_label(name, t))
 }
 
 /// How many subtrees the visible pass chose not to descend into.
@@ -729,15 +826,18 @@ unsafe fn visit_deepen(
 
     let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
     let (name, name_source) = resolve_name(el);
+    let had_own_name = name.is_some();
+    let my_idx = out.len();
     let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
     let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
     let frame = match (pos, size) {
         (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
         _ => None,
     };
-    out.push(AxElement { role, name, name_source, frame, depth });
+    out.push(AxElement { role, name, name_source, frame, depth, name_is_visible: false });
 
     if depth >= MAX_DEPTH {
+        resolve_label(out, my_idx, had_own_name);
         return false;
     }
     for child in children(el) {
@@ -745,6 +845,7 @@ unsafe fn visit_deepen(
             return true;
         }
     }
+    resolve_label(out, my_idx, had_own_name);
     false
 }
 
@@ -772,6 +873,7 @@ mod tests {
             name_source: source,
             frame: None,
             depth,
+            name_is_visible: false,
         }
     }
 
@@ -804,6 +906,67 @@ mod tests {
         assert_eq!(borrowed_static_text(&out, 0), None);
     }
 
+    fn sized(role: &str, name: &str, width: f64) -> AxElement {
+        AxElement {
+            role: role.to_string(),
+            name: Some(name.to_string()),
+            name_source: Some("AXTitle"),
+            frame: Some((0.0, 0.0, width, 24.0)),
+            depth: 1,
+            name_is_visible: false,
+        }
+    }
+
+    #[test]
+    fn an_icon_button_too_narrow_for_its_tooltip_is_not_self_labelling() {
+        // VS Code's activity bar: a 44px icon claiming the title
+        // "Search (⇧⌘F)". Electron routes the invisible aria-label through
+        // AXTitle, so trusting the attribute left this un-badged and
+        // unreachable.
+        let el = sized("AXRadioButton", "Search (⇧⌘F)", 44.0);
+        assert!(!decide_name_visible(&el, false));
+    }
+
+    #[test]
+    fn a_button_wide_enough_to_print_its_label_is_self_labelling() {
+        let el = sized("AXButton", "Save", 80.0);
+        assert!(decide_name_visible(&el, false));
+    }
+
+    #[test]
+    fn text_inside_the_element_settles_it_regardless_of_size() {
+        // An Explorer row is wide, but what proves the name is on screen is the
+        // static text inside it saying the same thing.
+        let el = sized("AXRow", "ax.rs", 300.0);
+        assert!(decide_name_visible(&el, true));
+    }
+
+    #[test]
+    fn a_menu_item_draws_its_own_title() {
+        // No text children to prove it, and the box is not measured against the
+        // title, but a menu item always shows its name.
+        let el = sized("AXMenuItem", "Save All", 20.0);
+        assert!(decide_name_visible(&el, false));
+    }
+
+    #[test]
+    fn an_unnamed_element_is_never_self_labelling() {
+        let mut el = sized("AXButton", "x", 200.0);
+        el.name = None;
+        assert!(!decide_name_visible(&el, false));
+    }
+
+    #[test]
+    fn icon_font_glyphs_are_not_readable_text() {
+        // VS Code publishes file-type icons as static text in the private use
+        // area. Taking the first text inside a row grabbed the icon, not the
+        // filename.
+        assert!(!is_readable_text("\u{ea7b}"));
+        assert!(!is_readable_text(""));
+        assert!(is_readable_text("ax.rs"));
+        assert!(is_readable_text("Ln 9, Col 1"));
+    }
+
     #[test]
     fn a_description_matching_the_visible_text_counts_as_the_same_label() {
         assert!(same_label("UTF-8", "UTF-8"));
@@ -818,5 +981,14 @@ mod tests {
         assert!(!same_label("Archive", "Inbox"));
         assert!(!same_label("", "anything"));
         assert!(!same_label("anything", ""));
+    }
+
+    #[test]
+    fn a_notification_count_inside_an_icon_does_not_prove_its_name_is_shown() {
+        // VS Code's activity bar draws a badge count inside the icon. A bare
+        // `contains` let that "4" stand in for the whole label, leaving the
+        // icon un-badged and unreachable.
+        assert!(!same_label("Source Control (⌃⇧G) - 4", "4"));
+        assert!(!same_label("Extensions (⇧⌘X) - 1 required", "1"));
     }
 }
