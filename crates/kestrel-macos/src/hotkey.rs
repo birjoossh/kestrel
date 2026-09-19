@@ -29,7 +29,7 @@
 //! ```
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
 
@@ -38,7 +38,7 @@ use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopSourceRef,
 };
 
-use crate::ax::{self, Walk};
+use crate::ax::{self, DeepenMsg, Walk};
 use crate::controller::{Action, Controller, Target};
 use crate::dispatch;
 use crate::overlay::{self, HintLabel, Style};
@@ -120,6 +120,11 @@ const CAP_SUSPENDED: u8 = 2;
 
 static CAPTURE: AtomicU8 = AtomicU8::new(CAP_AMBIENT);
 static TX: OnceLock<Sender<Msg>> = OnceLock::new();
+/// Bumped every time a new controller is installed. A background deepening
+/// carries the generation it was started for; if the user has clicked,
+/// re-activated, or stood down since, the numbers differ and its result is
+/// dropped instead of retargeting a session it does not describe.
+static WALK_GEN: AtomicU64 = AtomicU64::new(0);
 /// The tap's own port, so the callback can re-arm it. It cannot be passed as
 /// `user_info` because it does not exist until `CGEventTapCreate` returns.
 static TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -149,6 +154,10 @@ enum Msg {
     Key(Key),
     /// An enumeration finished (or failed).
     Walked(Box<Result<Walk, String>>),
+    /// The background pass finished the tree the fast pass could not (PRD
+    /// §11.7 phase 2). Carries the generation it was started for, so a walk
+    /// that outlived its session is discarded rather than applied.
+    Deepened(u64, Box<Walk>),
 }
 
 // --- the callback: swallow-or-pass, nothing else ---------------------------
@@ -289,6 +298,16 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
                         );
                     }
                     on_walked(session, *result, &tx)
+                }
+                Msg::Deepened(generation, walk) => {
+                    if debug_enabled() {
+                        eprintln!(
+                            "[kestrel] {} deepened -> {} elements (gen {generation})",
+                            state_name(&session),
+                            walk.elements.len()
+                        );
+                    }
+                    on_deepened(session, generation, *walk)
                 }
             };
         }
@@ -470,6 +489,117 @@ fn begin_arming(tx: &Sender<Msg>) -> Session {
     Session::Arming { pending: Vec::new() }
 }
 
+/// Reduce a walk to the elements worth putting a hint on.
+fn targets_from(walk: &Walk) -> Vec<Target> {
+    walk.elements
+        .iter()
+        .filter(|e| is_hintable(&e.role))
+        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
+        .map(|e| Target {
+            name: e.name.as_deref().and_then(clean_label),
+            frame: e.frame,
+            name_is_visible: e.name_is_visible,
+        })
+        .collect()
+}
+
+/// Kick off phase 2 — the background pass that finishes the tree the 1.5 s
+/// visible pass had to abandon (PRD §11.7).
+///
+/// Only worth starting when phase 1 might not have seen everything. A small
+/// native window is walked completely in one pass; re-walking it would spend a
+/// second of cross-process traffic to arrive at the same list.
+///
+/// Two ways phase 1 can fall short, and they are not the same:
+///
+///   * it ran out of budget — `truncated`, or `deferred` subtrees it skipped;
+///   * the tree it read was not finished being *built*.
+///
+/// The second is why a successful `AXManualAccessibility` forces a deepening on
+/// its own. That attribute asks a Chromium or Electron app to construct its
+/// content tree, and the construction is asynchronous — so phase 1 can walk a
+/// complete, untruncated, nothing-deferred tree that is complete only in the
+/// sense that the content does not exist yet. Gating on the budget alone
+/// assumed "phase 1 saw everything" implies "there is nothing more to see",
+/// which is false for exactly the apps that need phase 2 most.
+///
+/// `spawn_deepen(pid, true)` self-cancels the moment the user leaves the
+/// window, so nothing is spent indexing a window they walked away from.
+fn start_deepening(walk: &Walk, generation: u64, tx: &Sender<Msg>) {
+    let tree_may_still_be_building = walk.manual_ax_result == 0; // kAXErrorSuccess
+    if !walk.truncated && walk.deferred == 0 && !tree_may_still_be_building {
+        return;
+    }
+    let pid = walk.pid;
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let rx = ax::spawn_deepen(pid, true);
+        for msg in rx {
+            match msg {
+                DeepenMsg::Done(walk) => {
+                    let _ = tx.send(Msg::Deepened(generation, walk));
+                    return;
+                }
+                DeepenMsg::Cancelled => return,
+                DeepenMsg::Err(e) => {
+                    if debug_enabled() {
+                        eprintln!("[kestrel] deepen failed: {e}");
+                    }
+                    return;
+                }
+                DeepenMsg::Progress(_) => {}
+            }
+        }
+    });
+}
+
+/// Phase 2 landed. Swap the deeper index in behind the user, if the session it
+/// was started for is still the one on screen and they are not mid-keystroke.
+fn on_deepened(session: Session, generation: u64, walk: Walk) -> Session {
+    let Session::Hint(mut controller) = session else {
+        return session;
+    };
+    if generation != WALK_GEN.load(Ordering::SeqCst) {
+        return Session::Hint(controller);
+    }
+    let targets = targets_from(&walk);
+    let before = controller.labels().len();
+    if targets.len() <= before {
+        // Phase 2 read the whole tree and found no more than phase 1 did. For a
+        // browser that means the content tree genuinely is not there — not that
+        // the fast pass was too fast. Silence here read as "deepening never
+        // ran", which sent an earlier investigation after the wrong layer.
+        println!(
+            "\n  (deepened: {} elements, window {} — no new targets)",
+            walk.elements.len(),
+            walk.window_elements
+        );
+        reprint_prompt(&controller);
+        return Session::Hint(controller);
+    }
+    if !controller.retarget(targets) {
+        return Session::Hint(controller);
+    }
+    paint(&controller);
+    println!(
+        "\n  (deepened: {} targets, {} elements)",
+        controller.labels().len(),
+        walk.elements.len()
+    );
+    reprint_prompt(&controller);
+    Session::Hint(controller)
+}
+
+/// Put the live query back under the deepening note, so a background arrival
+/// does not leave the user's half-typed line scrolled away.
+fn reprint_prompt(controller: &Controller) {
+    let line = controller.status_line();
+    if !line.is_empty() {
+        print!("  {line}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+}
+
 fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -> Session {
     // A cancel or panic-suspend may have overtaken the walk.
     let Session::Arming { pending } = session else {
@@ -482,17 +612,7 @@ fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -
     };
 
     let total = walk.elements.len();
-    let targets: Vec<Target> = walk
-        .elements
-        .iter()
-        .filter(|e| is_hintable(&e.role))
-        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-        .map(|e| Target {
-            name: e.name.as_deref().and_then(clean_label),
-            frame: e.frame,
-            name_is_visible: e.name_is_visible,
-        })
-        .collect();
+    let targets = targets_from(&walk);
 
     if targets.is_empty() {
         CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
@@ -501,13 +621,27 @@ fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -
         return Session::Ambient;
     }
 
-    let app = walk.app_name.unwrap_or_else(|| format!("pid {}", walk.pid));
+    let app = walk.app_name.clone().unwrap_or_else(|| format!("pid {}", walk.pid));
     let mut controller = Controller::enter(targets);
+    let generation = WALK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    start_deepening(&walk, generation, tx);
 
     println!(
         "\n── HINT: {app} ── {} targets ({total} elements, {} ms) ──",
         controller.labels().len(),
         walk.elapsed_ms
+    );
+    // A browser whose content tree never materialised still reports a healthy
+    // total, because the menu bar alone is a couple of hundred items. Say what
+    // the *window* gave us, and what the app said when asked to build its tree,
+    // so an empty content tree is legible instead of looking like a slow walk.
+    println!(
+        "  window {} · menu bar {} · deferred {} · manual-AX: {} · enhanced-AX: {}",
+        walk.window_elements,
+        total - walk.window_elements,
+        walk.deferred,
+        ax::ax_error_str(walk.manual_ax_result),
+        ax::ax_error_str(walk.enhanced_ax_result)
     );
     paint(&controller);
     print_labels(&controller);

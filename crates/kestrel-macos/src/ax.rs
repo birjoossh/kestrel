@@ -13,7 +13,7 @@ use accessibility_sys::{
     kAXChildrenAttribute, kAXDescriptionAttribute, kAXErrorSuccess, kAXFocusedApplicationAttribute,
     kAXHelpAttribute, kAXPositionAttribute, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
     kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXError, AXUIElementCopyAttributeValue,
-    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef,
+    AXUIElementCopyMultipleAttributeValues, AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef,
     AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID, AXValueGetValue,
     AXValueRef,
 };
@@ -67,6 +67,12 @@ pub struct AxElement {
     pub name_is_visible: bool,
     pub frame: Option<(f64, f64, f64, f64)>,
     pub depth: u32,
+    /// Index of this element's parent in the same `Vec`, if it has one.
+    ///
+    /// The walk is breadth-first, so an element's subtree is scattered through
+    /// the list rather than sitting immediately after it. Structure therefore
+    /// has to be recorded, not inferred from position.
+    pub parent: Option<usize>,
 }
 
 impl AxElement {
@@ -90,16 +96,41 @@ pub struct Walk {
     pub elapsed_ms: u128,
     /// True if `AXChildren` traversal was cut off by the safety caps below.
     pub truncated: bool,
+    /// How many subtrees this walk declined to descend into. Nonzero means part
+    /// of the tree is unread, so phase 2 has work to do. Carried per-walk rather
+    /// than read from a global: two walks can be in flight at once (a
+    /// post-click re-enumeration racing a re-activation) and the loser would
+    /// otherwise answer for the winner.
+    pub deferred: usize,
+    /// Elements found under the focused window, before the menu bar was walked
+    /// as a second root.
+    ///
+    /// Worth separating because the totals hide the failure that matters. A
+    /// browser whose content tree never materialised still reports a couple of
+    /// hundred elements — they are all menu items, from a menu bar that is
+    /// walked four deep — and the window itself contributed a dozen. One number
+    /// says "the walk found plenty"; these two say "the window is empty".
+    pub window_elements: usize,
     /// Result of trying to set `AXManualAccessibility` on the app element — the
     /// technique for coaxing Electron/Chromium into building its content tree
     /// (PRD §11.2). `kAXErrorSuccess`, `kAXErrorAttributeUnsupported` (the R1
     /// failure signature), or another `AXError`.
     pub manual_ax_result: AXError,
+    /// Result of the same for `AXEnhancedUserInterface`, the attribute Chromium
+    /// documents itself as watching. Reported separately because an app can
+    /// refuse one and honour the other.
+    pub enhanced_ax_result: AXError,
 }
 
 /// String value of the private attribute that asks a Chromium/Electron app to
 /// build its full accessibility tree.
 const AX_MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
+/// The attribute Chromium actually watches to decide whether to build its
+/// content tree. `AXManualAccessibility` exists *because* this one is reserved
+/// by VoiceOver — it was added so third-party tools had a switch of their own,
+/// not as a replacement. Setting only the manual one leaves an app that honours
+/// just the original with no reason to build anything.
+const AX_ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
 
 const MAX_DEPTH: u32 = 60;
 const MAX_ELEMENTS: usize = 40_000;
@@ -175,9 +206,13 @@ unsafe fn copy_attr(el: AXUIElementRef, attr: &str) -> Option<CFType> {
 /// Copy a string-valued attribute, trimmed; `None` if absent, non-string, or
 /// empty after trimming.
 unsafe fn attr_string(el: AXUIElementRef, attr: &str) -> Option<String> {
-    let v = copy_attr(el, attr)?;
-    let s = v.downcast::<CFString>()?;
-    let text = s.to_string();
+    slot_string(&copy_attr(el, attr)?)
+}
+
+/// Decode one already-fetched value as a trimmed, non-empty string. A slot
+/// holding a number, a boolean, or a batched read's error marker is absent.
+fn slot_string(v: &CFType) -> Option<String> {
+    let text = v.downcast::<CFString>()?.to_string();
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
@@ -188,7 +223,15 @@ unsafe fn attr_string(el: AXUIElementRef, attr: &str) -> Option<String> {
 
 /// Copy a CGPoint/CGSize-valued attribute (wrapped in an `AXValue`).
 unsafe fn attr_pair(el: AXUIElementRef, attr: &str, ty: u32) -> Option<(f64, f64)> {
-    let v = copy_attr(el, attr)?;
+    slot_pair(&copy_attr(el, attr)?, ty)
+}
+
+/// Decode one already-fetched value as a CGPoint/CGSize pair.
+///
+/// A slot that holds anything else — including the `AXValue` of type
+/// `kAXValueTypeAXError` that a batched read puts where an attribute failed —
+/// reads as absent.
+unsafe fn slot_pair(v: &CFType, ty: u32) -> Option<(f64, f64)> {
     if CFGetTypeID(v.as_CFTypeRef()) != AXValueGetTypeID() {
         return None;
     }
@@ -251,20 +294,114 @@ unsafe fn visible_children(el: AXUIElementRef) -> (Vec<AxElem>, bool) {
     (child_refs(el, kAXChildrenAttribute), false)
 }
 
-unsafe fn resolve_name(el: AXUIElementRef) -> (Option<String>, Option<&'static str>) {
-    if let Some(s) = attr_string(el, kAXTitleAttribute) {
-        return (Some(s), Some("AXTitle"));
+/// Every attribute the walk needs from an element, fetched in one round trip.
+///
+/// Order matters: `read_attrs` decodes the reply positionally.
+const BATCH_ATTRS: [&str; 7] = [
+    kAXRoleAttribute,
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXValueAttribute,
+    kAXHelpAttribute,
+];
+
+/// One element's attributes, already out of CoreFoundation.
+///
+/// Reading these one at a time cost 3–7 cross-process round trips per element,
+/// which is what made a slow-AX app (Mail: ~6,500 µs/element) unwalkable inside
+/// the phase-1 budget — finding L-1. `AXUIElementCopyMultipleAttributeValues`
+/// fetches all seven in one message; everything below this point is pure, so
+/// the decoding rules are testable without a Mac.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawAttrs {
+    pub role: Option<String>,
+    pub position: Option<(f64, f64)>,
+    pub size: Option<(f64, f64)>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub value: Option<String>,
+    pub help: Option<String>,
+}
+
+impl RawAttrs {
+    pub fn role(&self) -> String {
+        self.role.clone().unwrap_or_else(|| "<no role>".to_string())
     }
-    if let Some(s) = attr_string(el, kAXDescriptionAttribute) {
-        return (Some(s), Some("AXDescription"));
+
+    pub fn frame(&self) -> Option<(f64, f64, f64, f64)> {
+        match (self.position, self.size) {
+            (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
+            _ => None,
+        }
     }
-    if let Some(s) = attr_string(el, kAXValueAttribute) {
-        return (Some(s), Some("AXValue"));
+
+    /// The element's name by kestrel-core's priority, and which attribute gave
+    /// it. Mirrors `resolve_name` over pre-fetched values.
+    pub fn name(&self) -> (Option<String>, Option<&'static str>) {
+        let candidates = [
+            (&self.title, "AXTitle"),
+            (&self.description, "AXDescription"),
+            (&self.value, "AXValue"),
+            (&self.help, "AXHelp"),
+        ];
+        for (raw, source) in candidates {
+            if let Some(text) = raw.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                return (Some(text.to_string()), Some(source));
+            }
+        }
+        (None, None)
     }
-    if let Some(s) = attr_string(el, kAXHelpAttribute) {
-        return (Some(s), Some("AXHelp"));
+}
+
+/// Fetch every attribute the walk needs from one element in a single
+/// cross-process message (finding L-1).
+///
+/// `options` is 0 rather than `kAXCopyMultipleAttributeOptionStopOnError`: we
+/// want the whole reply even when some attributes are unsupported, which is the
+/// normal case — a plain `AXGroup` has no title and no help. Failed slots come
+/// back as `AXValue`s of type `kAXValueTypeAXError` and decode to `None`.
+///
+/// If the batch call fails outright the reader falls back to one-at-a-time
+/// reads, so an AX server that rejects it loses speed, not coverage.
+unsafe fn read_attrs(el: AXUIElementRef) -> RawAttrs {
+    let names: Vec<CFString> = BATCH_ATTRS.iter().map(|a| CFString::new(a)).collect();
+    let request = CFArray::from_CFTypes(&names);
+    let mut raw: CFArrayRef = std::ptr::null();
+    let err =
+        AXUIElementCopyMultipleAttributeValues(el, request.as_concrete_TypeRef(), 0, &mut raw);
+    if err != kAXErrorSuccess || raw.is_null() {
+        return read_attrs_individually(el);
     }
-    (None, None)
+    let values = CFArray::<CFType>::wrap_under_create_rule(raw);
+    if values.len() as usize != BATCH_ATTRS.len() {
+        // A short reply cannot be matched to attributes positionally.
+        return read_attrs_individually(el);
+    }
+    let slot = |i: isize| values.get(i).map(|v| v.clone());
+    RawAttrs {
+        role: slot(0).as_ref().and_then(slot_string),
+        position: slot(1).as_ref().and_then(|v| slot_pair(v, kAXValueTypeCGPoint)),
+        size: slot(2).as_ref().and_then(|v| slot_pair(v, kAXValueTypeCGSize)),
+        title: slot(3).as_ref().and_then(slot_string),
+        description: slot(4).as_ref().and_then(slot_string),
+        value: slot(5).as_ref().and_then(slot_string),
+        help: slot(6).as_ref().and_then(slot_string),
+    }
+}
+
+/// The pre-L-1 path: one message per attribute. Kept as the fallback.
+unsafe fn read_attrs_individually(el: AXUIElementRef) -> RawAttrs {
+    RawAttrs {
+        role: attr_string(el, kAXRoleAttribute),
+        position: attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint),
+        size: attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize),
+        title: attr_string(el, kAXTitleAttribute),
+        description: attr_string(el, kAXDescriptionAttribute),
+        value: attr_string(el, kAXValueAttribute),
+        help: attr_string(el, kAXHelpAttribute),
+    }
 }
 
 /// Read an i32-valued entry from a CG window-info dictionary.
@@ -345,17 +482,26 @@ unsafe fn frontmost_app() -> Result<AxElem, String> {
         .to_string())
 }
 
-/// Ask a Chromium/Electron app to build its full AX tree. Returns the `AXError`
-/// so the caller can report `kAXErrorAttributeUnsupported` — the R1 failure
-/// signature for apps like VS Code.
-unsafe fn enable_manual_accessibility(app: AXUIElementRef) -> AXError {
-    let attr = CFString::new(AX_MANUAL_ACCESSIBILITY);
+/// Ask a Chromium/Electron app to build its full AX tree.
+///
+/// Both switches are thrown, because apps do not agree on which one they
+/// honour. `AXEnhancedUserInterface` is the original signal — "an assistive
+/// client is present" — and is what Chromium documents itself as watching;
+/// `AXManualAccessibility` was added later precisely because VoiceOver owns the
+/// first one, giving third-party tools a switch they could set without
+/// impersonating a screen reader. An app may implement either, both, or (per a
+/// long-standing Electron bug) answer `kAXErrorAttributeUnsupported` to the
+/// manual one while still responding to the original.
+///
+/// Returns both results so the caller can report them; either succeeding is
+/// enough to expect a tree.
+unsafe fn enable_accessibility(app: AXUIElementRef) -> (AXError, AXError) {
     let yes = CFBoolean::true_value();
-    AXUIElementSetAttributeValue(
-        app,
-        attr.as_concrete_TypeRef(),
-        yes.as_CFTypeRef(),
-    )
+    let set = |name: &str| {
+        let attr = CFString::new(name);
+        AXUIElementSetAttributeValue(app, attr.as_concrete_TypeRef(), yes.as_CFTypeRef())
+    };
+    (set(AX_MANUAL_ACCESSIBILITY), set(AX_ENHANCED_USER_INTERFACE))
 }
 
 /// Run a walk body on a worker thread, abandoning it after `hard_timeout_secs`
@@ -412,84 +558,167 @@ unsafe fn focused_window(app: AXUIElementRef) -> Option<(AxElem, (f64, f64, f64,
 /// virtualised lists that report thousands of rows in tree order.
 const VISIBLE_CHILD_SCAN_CAP: usize = 400;
 
-/// Visible-pass recursion. Only records elements that are actually on screen
-/// (frame intersects the focused window); anything off-screen, past the depth
-/// cap, or beyond the per-node scan cap is counted in `deferred` for phase 2.
-#[allow(clippy::too_many_arguments)]
-unsafe fn visit_visible(
-    el: AXUIElementRef,
-    depth: u32,
+/// How a level-order walk is bounded, and what it is allowed to descend into.
+pub struct WalkPlan {
+    /// Levels below the root to expand.
+    depth_cap: u32,
+    /// Stop recording past this many elements.
+    max_elements: usize,
+    /// Prefer `AXVisibleRows`/`AXVisibleChildren` when a container publishes
+    /// one. Phase 1 wants the viewport subset (a table reports thousands of
+    /// virtualised rows in tree order); phase 2 wants every child.
+    prefer_viewport_subset: bool,
+    /// Children examined per node when no viewport subset is available.
+    child_scan_cap: usize,
+    /// Prune subtrees whose rectangle misses this. `None` for the menu bar,
+    /// which sits outside every window rectangle by definition.
+    window: Option<(f64, f64, f64, f64)>,
+}
+
+/// Why a walk stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkStop {
+    /// Every node within the plan's bounds was read.
+    Complete,
+    /// A budget ran out — elements remain unread.
+    Truncated,
+    /// The caller asked to stop (the user left the window).
+    Cancelled,
+}
+
+/// Read a tree **breadth-first**, one depth level at a time.
+///
+/// Depth-first spends a fixed budget on whichever subtree it happens to enter
+/// first. On a mail client that is the folder sidebar, and the message list —
+/// everything the user is actually looking at — is never reached: the walk runs
+/// out of time three levels deep in the first thing it touched. The failure is
+/// invisible, because the element count looks healthy.
+///
+/// Level order makes exhaustion degrade evenly instead. Every element at depth
+/// *n* is read before any at depth *n+1*, so a budget that runs out costs the
+/// deepest, most specific elements everywhere rather than entire regions of the
+/// screen. Shallow elements are also the ones worth hinting: a toolbar button
+/// sits far above the span inside the label inside the cell.
+///
+/// `tick` is called once per element with the running count; returning `false`
+/// cancels the walk.
+unsafe fn walk_levels(
+    root: AXUIElementRef,
+    plan: &WalkPlan,
     out: &mut Vec<AxElement>,
     max_depth: &mut u32,
-    deadline: Instant,
-    win: Option<(f64, f64, f64, f64)>,
     deferred: &mut usize,
-    depth_cap: u32,
-) -> bool {
-    if out.len() >= VISIBLE_MAX_ELEMENTS || Instant::now() >= deadline {
-        *deferred += 1;
-        return true;
-    }
-
-    let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
-    let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
-    let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
-    let frame = match (pos, size) {
-        (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
-        _ => None,
-    };
-
-    // Prune anything with a real rectangle that's outside the window — its whole
-    // subtree is off-screen. Elements with no geometry are kept (containers
-    // often report none) and pruned by depth instead.
-    if let (Some(f), Some(w)) = (frame, win) {
-        if !rects_intersect(f, w) {
-            *deferred += 1;
-            return false;
+    deadline: Instant,
+    tick: &mut dyn FnMut(usize) -> bool,
+) -> WalkStop {
+    // Record one element and return its index, or `None` if it was pruned.
+    unsafe fn record(
+        el: AXUIElementRef,
+        depth: u32,
+        parent: Option<usize>,
+        plan: &WalkPlan,
+        out: &mut Vec<AxElement>,
+        max_depth: &mut u32,
+        deferred: &mut usize,
+    ) -> Option<usize> {
+        let attrs = read_attrs(el);
+        let frame = attrs.frame();
+        // Anything with a real rectangle outside the window takes its whole
+        // subtree off screen with it. Elements with no geometry are kept —
+        // containers routinely report none — and bounded by depth instead.
+        if let (Some(f), Some(w)) = (frame, plan.window) {
+            if !rects_intersect(f, w) {
+                *deferred += 1;
+                return None;
+            }
         }
+        if depth > *max_depth {
+            *max_depth = depth;
+        }
+        let (name, name_source) = attrs.name();
+        let idx = out.len();
+        out.push(AxElement {
+            role: attrs.role(),
+            name,
+            name_source,
+            frame,
+            depth,
+            parent,
+            name_is_visible: false,
+        });
+        Some(idx)
     }
 
-    if depth > *max_depth {
-        *max_depth = depth;
-    }
-    let (name, name_source) = resolve_name(el);
-    let had_own_name = name.is_some();
-    let my_idx = out.len();
-    out.push(AxElement { role, name, name_source, frame, depth, name_is_visible: false });
-
-    if depth >= depth_cap {
-        *deferred += 1;
-        return false;
+    let Some(root_guard) = AxElem::from_borrowed(root) else {
+        return WalkStop::Complete;
+    };
+    let Some(root_idx) = record(root, 0, None, plan, out, max_depth, deferred) else {
+        return WalkStop::Complete;
+    };
+    if !tick(out.len()) {
+        return WalkStop::Cancelled;
     }
 
-    let (kids, is_subset) = visible_children(el);
-    let scan = if is_subset {
-        kids.len()
+    // (element, its index in `out`) for every node at the level being expanded.
+    let mut frontier: Vec<(AxElem, usize)> = vec![(root_guard, root_idx)];
+
+    for depth in 1..=plan.depth_cap {
+        if frontier.is_empty() {
+            return WalkStop::Complete;
+        }
+        let mut next: Vec<(AxElem, usize)> = Vec::new();
+        for (parent_el, parent_idx) in &frontier {
+            if out.len() >= plan.max_elements || Instant::now() >= deadline {
+                // Everything still queued, plus this level's remainder, is
+                // unread. Phase 2 picks it up.
+                *deferred += frontier.len() + next.len();
+                return WalkStop::Truncated;
+            }
+
+            let (kids, is_subset) = if plan.prefer_viewport_subset {
+                visible_children(parent_el.as_ref())
+            } else {
+                (children(parent_el.as_ref()), false)
+            };
+            let scan = if is_subset { kids.len() } else { kids.len().min(plan.child_scan_cap) };
+            if kids.len() > scan {
+                *deferred += kids.len() - scan;
+            }
+
+            for (seen, child) in kids.iter().take(scan).enumerate() {
+                // Checked per child, not just per parent: phase 2 lifts the
+                // scan cap, so one container with thousands of children would
+                // otherwise run the element budget far past its limit before
+                // the next parent got a look.
+                if out.len() >= plan.max_elements || Instant::now() >= deadline {
+                    *deferred += frontier.len() + next.len() + (scan - seen);
+                    return WalkStop::Truncated;
+                }
+                let Some(idx) =
+                    record(child.as_ref(), depth, Some(*parent_idx), plan, out, max_depth, deferred)
+                else {
+                    continue;
+                };
+                if !tick(out.len()) {
+                    return WalkStop::Cancelled;
+                }
+                if depth < plan.depth_cap {
+                    if let Some(g) = AxElem::from_borrowed(child.as_ref()) {
+                        next.push((g, idx));
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+
+    // Anything still queued sits at the depth cap.
+    *deferred += frontier.len();
+    if frontier.is_empty() {
+        WalkStop::Complete
     } else {
-        kids.len().min(VISIBLE_CHILD_SCAN_CAP)
-    };
-    if kids.len() > scan {
-        *deferred += kids.len() - scan;
+        WalkStop::Truncated
     }
-
-    let mut truncated = false;
-    for child in kids.iter().take(scan) {
-        if visit_visible(
-            child.as_ref(),
-            depth + 1,
-            out,
-            max_depth,
-            deadline,
-            win,
-            deferred,
-            depth_cap,
-        ) {
-            truncated = true;
-        }
-    }
-
-    resolve_label(out, my_idx, had_own_name);
-    truncated
 }
 
 /// Name source for a label adopted from a descendant's on-screen text. Kept
@@ -497,15 +726,30 @@ unsafe fn visit_visible(
 /// element's own.
 pub const STATIC_TEXT_SOURCE: &str = "AXStaticText(descendant)";
 
+/// Settle every element's label and visibility, once the whole tree is read.
+///
+/// This has to be a second pass now that the walk is breadth-first: an
+/// element's descendants are not known until the levels below it are done, so
+/// there is no point during the traversal at which a node's subtree is final.
+/// Called from both walks so they cannot drift apart.
+fn resolve_labels(out: &mut [AxElement]) {
+    let kids = child_map(out);
+    for idx in 0..out.len() {
+        // Nothing has borrowed yet, so a name present here is the element's own.
+        let had_own_name = out[idx].name.is_some();
+        resolve_label(out, &kids, idx, had_own_name);
+    }
+}
+
 /// Once an element's subtree is in `out`, settle what its label is and whether
-/// the user can see it. Called from both walks so they cannot drift apart.
-fn resolve_label(out: &mut [AxElement], my_idx: usize, had_own_name: bool) {
+/// the user can see it.
+fn resolve_label(out: &mut [AxElement], kids: &ChildMap, my_idx: usize, had_own_name: bool) {
     if !had_own_name {
         // A row or cell usually carries no name of its own — the text the user
         // reads lives in a descendant. Adopt it, so the element counts as
         // self-labelling rather than falling through to a synthetic code and
         // getting a badge printed over legible text.
-        if let Some(text) = borrowed_static_text(out, my_idx) {
+        if let Some(text) = borrowed_static_text(out, kids, my_idx) {
             out[my_idx].name = Some(text);
             out[my_idx].name_source = Some(STATIC_TEXT_SOURCE);
         }
@@ -513,7 +757,7 @@ fn resolve_label(out: &mut [AxElement], my_idx: usize, had_own_name: bool) {
     let shows_its_name = out[my_idx]
         .name
         .clone()
-        .is_some_and(|n| name_is_shown_inside(out, my_idx, &n));
+        .is_some_and(|n| name_is_shown_inside(out, kids, my_idx, &n));
     out[my_idx].name_is_visible = decide_name_visible(&out[my_idx], shows_its_name);
 }
 
@@ -552,12 +796,28 @@ fn decide_name_visible(el: &AxElement, shows_its_name: bool) -> bool {
     if SELF_DRAWN_ROLES.contains(&el.role.as_str()) {
         return true;
     }
-    // Otherwise the name is only on screen if the element is big enough to
-    // print it. An icon button is far too narrow for its own tooltip.
+    // With no text inside and no self-drawing role, all that is left is the
+    // shape of the box — and shape can only ever *rule out* a printed label,
+    // never establish one. Both conditions have to hold.
     match el.frame {
-        Some((_, _, w, _)) => w >= approx_text_width(name),
+        Some((_, _, w, h)) => fits_a_printed_label(w, h, name),
         None => false,
     }
+}
+
+/// A control is about as tall as it is wide when it holds an icon; one that
+/// prints a word is much wider than tall.
+///
+/// Width alone was the whole test, and it reads as "could this box hold that
+/// string?" — which is not the same question as "does it show it". VS Code's
+/// 48px square "Manage" gear clears a six-character name comfortably, so it was
+/// judged self-labelling and drew no badge: an icon the user could neither read
+/// nor see was hintable. The icons either side of it escaped only because their
+/// names carry a keybinding and were long enough to fail on width by accident.
+const MIN_LABEL_ASPECT: f64 = 2.0;
+
+fn fits_a_printed_label(w: f64, h: f64, name: &str) -> bool {
+    h > 0.0 && w >= approx_text_width(name) && w >= h * MIN_LABEL_ASPECT
 }
 
 /// Do an accessibility name and some on-screen text refer to the same thing?
@@ -568,14 +828,42 @@ fn decide_name_visible(el: &AxElement, shows_its_name: bool) -> bool {
 /// `contains` let the "4" in a notification badge prove that
 /// "Source Control (⌃⇧G) - 4" was written on screen. It is not.
 fn same_label(name: &str, text: &str) -> bool {
-    /// Below this, a fragment is a counter or a punctuation mark, not a label.
-    const MIN_FRAGMENT: usize = 4;
-
     let a = name.trim().to_lowercase();
     let b = text.trim().to_lowercase();
     if a.is_empty() || b.is_empty() {
         return false;
     }
+    if refers_to_same(&a, &b) {
+        return true;
+    }
+    // Apps append the shortcut to the accessible name — "Ports (⇧⌘P)" for a tab
+    // that reads "Ports". That suffix is an annotation, not part of what is
+    // drawn, so a name that still does not match gets one more try without it.
+    // The length ratio below was standing in for this and got it wrong: "Ports"
+    // is just under half of "Ports (⇧⌘P)", so a correct match was rejected and
+    // the tab took a badge over text it already showed.
+    match without_trailing_parenthetical(&a) {
+        Some(stripped) => refers_to_same(stripped, &b),
+        None => false,
+    }
+}
+
+/// A trailing `(…)` group, removed — `None` when there isn't one, or when
+/// removing it would leave nothing.
+fn without_trailing_parenthetical(s: &str) -> Option<&str> {
+    let t = s.trim_end();
+    if !t.ends_with(')') {
+        return None;
+    }
+    let head = t[..t.rfind('(')?].trim_end();
+    (!head.is_empty()).then_some(head)
+}
+
+/// The comparison itself, on two already-normalised strings.
+fn refers_to_same(a: &str, b: &str) -> bool {
+    /// Below this, a fragment is a counter or a punctuation mark, not a label.
+    const MIN_FRAGMENT: usize = 4;
+
     if a == b {
         return true;
     }
@@ -583,10 +871,15 @@ fn same_label(name: &str, text: &str) -> bool {
     // whole name, the name is on screen — settled, whatever else it says. But
     // if the *name* merely contains the text, that text may be a fragment, so
     // it has to be a substantial one.
-    if b.contains(a.as_str()) {
+    if b.contains(a) {
         return true;
     }
-    a.contains(b.as_str()) && b.chars().count() >= MIN_FRAGMENT && b.len() * 2 >= a.len()
+    // Both sides counted in characters. Mixing `chars().count()` with `len()`
+    // made any name carrying keybinding glyphs — three bytes each — look half
+    // again as long as it reads.
+    a.contains(b)
+        && b.chars().count() >= MIN_FRAGMENT
+        && b.chars().count() * 2 >= a.chars().count()
 }
 
 /// How far below an element its own label can plausibly live. Beyond this the
@@ -599,15 +892,50 @@ const MAX_SUBTREE_SCAN: usize = 96;
 ///
 /// Bounded by *depth*, not element count: Electron stacks several frameless
 /// wrapper groups between a row and the text inside it.
-fn subtree_texts(out: &[AxElement], idx: usize) -> impl Iterator<Item = &str> {
-    let parent_depth = out[idx].depth;
-    out.iter()
-        .skip(idx + 1)
-        .take(MAX_SUBTREE_SCAN)
-        .take_while(move |e| e.depth > parent_depth)
-        .filter(move |e| e.depth <= parent_depth + MAX_DEPTH_BELOW)
-        .filter(|e| e.role == "AXStaticText")
-        .filter_map(|e| e.name.as_deref())
+/// Child indices for every element, derived from the parent links.
+pub type ChildMap = Vec<Vec<usize>>;
+
+/// Invert the parent links once so subtree scans are cheap.
+fn child_map(out: &[AxElement]) -> ChildMap {
+    let mut kids: ChildMap = vec![Vec::new(); out.len()];
+    for (i, e) in out.iter().enumerate() {
+        if let Some(p) = e.parent {
+            if p < out.len() {
+                kids[p].push(i);
+            }
+        }
+    }
+    kids
+}
+
+fn subtree_texts<'a>(out: &'a [AxElement], kids: &ChildMap, idx: usize) -> Vec<&'a str> {
+    let root_depth = out[idx].depth;
+    let mut texts = Vec::new();
+    let mut scanned = 0usize;
+    // Depth-first through the child map. The array is in level order, so
+    // "the first text inside this element" has to mean first in the tree —
+    // index order would hand a row the text of whichever sibling was laid
+    // down first at that depth.
+    let mut stack: Vec<usize> = kids[idx].iter().rev().copied().collect();
+    while let Some(i) = stack.pop() {
+        scanned += 1;
+        if scanned > MAX_SUBTREE_SCAN {
+            break;
+        }
+        let e = &out[i];
+        // Past this the text belongs to something nested inside, not to this
+        // element — and everything below it is deeper still.
+        if e.depth > root_depth + MAX_DEPTH_BELOW {
+            continue;
+        }
+        if e.role == "AXStaticText" {
+            if let Some(name) = e.name.as_deref() {
+                texts.push(name);
+            }
+        }
+        stack.extend(kids[i].iter().rev().copied());
+    }
+    texts
 }
 
 /// Is this string something a person could read and type?
@@ -626,21 +954,20 @@ fn is_private_use(c: char) -> bool {
 
 /// The first readable text inside the subtree — the element's label when it
 /// claims none of its own.
-fn borrowed_static_text(out: &[AxElement], idx: usize) -> Option<String> {
-    subtree_texts(out, idx)
+fn borrowed_static_text(out: &[AxElement], kids: &ChildMap, idx: usize) -> Option<String> {
+    subtree_texts(out, kids, idx)
+        .into_iter()
         .find(|t| is_readable_text(t))
         .map(str::to_string)
 }
 
 /// Does some text inside this element say what its accessibility name says?
 /// If so the name is printed on screen, not hidden metadata.
-fn name_is_shown_inside(out: &[AxElement], idx: usize, name: &str) -> bool {
-    subtree_texts(out, idx).any(|t| is_readable_text(t) && same_label(name, t))
+fn name_is_shown_inside(out: &[AxElement], kids: &ChildMap, idx: usize, name: &str) -> bool {
+    subtree_texts(out, kids, idx)
+        .into_iter()
+        .any(|t| is_readable_text(t) && same_label(name, t))
 }
-
-/// How many subtrees the visible pass chose not to descend into.
-pub static LAST_VISIBLE_DEFERRED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 unsafe fn walk_visible_inner() -> Result<Walk, String> {
     let app = frontmost_app()?;
@@ -652,8 +979,8 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     // Chromium/Electron only build their content tree once this is set, and it
     // is not instantaneous — without the settle we walk the menu bar and little
     // else (observed on Vivaldi: 12 elements, all menu chrome).
-    let manual_ax_result = enable_manual_accessibility(app.as_ref());
-    if manual_ax_result == kAXErrorSuccess {
+    let (manual_ax_result, enhanced_ax_result) = enable_accessibility(app.as_ref());
+    if manual_ax_result == kAXErrorSuccess || enhanced_ax_result == kAXErrorSuccess {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
@@ -670,16 +997,26 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     let mut elements = Vec::new();
     let mut max_depth = 0u32;
     let mut deferred = 0usize;
-    let truncated = visit_visible(
+    let mut never_cancel = |_n: usize| true;
+    let window_plan = WalkPlan {
+        depth_cap: VISIBLE_DEPTH,
+        max_elements: VISIBLE_MAX_ELEMENTS,
+        prefer_viewport_subset: true,
+        child_scan_cap: VISIBLE_CHILD_SCAN_CAP,
+        window: win,
+    };
+    let stop = walk_levels(
         root,
-        0,
+        &window_plan,
         &mut elements,
         &mut max_depth,
-        deadline,
-        win,
         &mut deferred,
-        VISIBLE_DEPTH,
+        deadline,
+        &mut never_cancel,
     );
+    let truncated = stop == WalkStop::Truncated;
+
+    let window_elements = elements.len();
 
     // The menu bar hangs off the application, not the window, so rooting the
     // walk at the focused window (to avoid double-listing multi-window apps)
@@ -689,27 +1026,44 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     if let Some(menubar_val) = copy_attr(app.as_ref(), "AXMenuBar") {
         let menubar = menubar_val.as_CFTypeRef() as AXUIElementRef;
         if !menubar.is_null() {
-            visit_visible(
+            let menubar_plan = WalkPlan {
+                depth_cap: MENUBAR_DEPTH,
+                max_elements: VISIBLE_MAX_ELEMENTS,
+                prefer_viewport_subset: true,
+                child_scan_cap: VISIBLE_CHILD_SCAN_CAP,
+                window: None,
+            };
+            walk_levels(
                 menubar,
-                0,
+                &menubar_plan,
                 &mut elements,
                 &mut max_depth,
-                deadline,
-                None,
                 &mut deferred,
-                MENUBAR_DEPTH,
+                deadline,
+                &mut never_cancel,
             );
         }
     }
 
+    resolve_labels(&mut elements);
     let elapsed_ms = start.elapsed().as_millis();
-    LAST_VISIBLE_DEFERRED.store(deferred, std::sync::atomic::Ordering::Relaxed);
 
     if elements.len() <= 1 {
         return Err(format!("focused app (pid {pid}) returned an empty visible tree"));
     }
 
-    Ok(Walk { pid, app_name, elements, max_depth, elapsed_ms, truncated, manual_ax_result })
+    Ok(Walk {
+        pid,
+        app_name,
+        elements,
+        max_depth,
+        elapsed_ms,
+        truncated,
+        deferred,
+        window_elements,
+        manual_ax_result,
+        enhanced_ax_result,
+    })
 }
 
 /// Phase 1: the fast, on-screen-only pass. Bounded to a few seconds.
@@ -728,8 +1082,14 @@ pub enum DeepenMsg {
     Err(String),
 }
 
-/// Phase 2: keep walking `pid`'s full tree on a background thread, reporting
-/// progress.
+/// Phase 2: finish the walk the phase-1 budget cut short, on a background
+/// thread, reporting progress.
+///
+/// Scoped to the focused window and its menu bar, and pruned against the window
+/// rectangle, exactly as phase 1 is — the difference is the budget, not the
+/// discipline. Where phase 1 stops at 1.5 s / 2,500 elements / depth 32, this
+/// runs to 12 s / 40,000 / depth 60 and reads every child rather than a
+/// viewport subset, so virtualised rows scrolled into view are picked up.
 ///
 /// With `cancel_on_focus_loss` (the real HINT-mode behaviour) it stops early,
 /// sending `Cancelled`, as soon as `pid` is no longer the frontmost app — so we
@@ -762,25 +1122,84 @@ unsafe fn deepen_inner(
         .ok_or("AXUIElementCreateApplication returned null")?;
     AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
     let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
-    let manual_ax_result = enable_manual_accessibility(app.as_ref());
+    let (manual_ax_result, enhanced_ax_result) = enable_accessibility(app.as_ref());
 
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_secs(WALK_DEADLINE_SECS);
     let mut elements = Vec::new();
     let mut max_depth = 0u32;
-    let cancelled = visit_deepen(
-        app.as_ref(),
-        0,
+    let mut deferred = 0usize;
+
+    /// How often the background pass reports progress and re-checks that the
+    /// user is still in the window it is indexing.
+    const FOCUS_CHECK_EVERY: usize = 250;
+    let mut since_check = 0usize;
+    let mut tick = |n: usize| {
+        since_check += 1;
+        if since_check < FOCUS_CHECK_EVERY {
+            return true;
+        }
+        since_check = 0;
+        let _ = tx.send(DeepenMsg::Progress(n));
+        still_focused()
+    };
+
+    // Same roots as phase 1: the focused window (so a second window is not
+    // listed twice) plus the menu bar, which hangs off the application and sits
+    // outside every window rectangle by definition.
+    let focused = focused_window(app.as_ref());
+    let (root, win) = match &focused {
+        Some((el, frame)) => (el.as_ref(), Some(*frame)),
+        None => (app.as_ref(), None),
+    };
+    let window_plan = WalkPlan {
+        depth_cap: MAX_DEPTH,
+        max_elements: MAX_ELEMENTS,
+        // Every child, including the virtualised rows a viewport subset hides —
+        // that breadth is the point of the pass. Off-screen ones are still
+        // pruned by their own rectangle.
+        prefer_viewport_subset: false,
+        child_scan_cap: usize::MAX,
+        window: win,
+    };
+    if walk_levels(
+        root,
+        &window_plan,
         &mut elements,
         &mut max_depth,
+        &mut deferred,
         deadline,
-        tx,
-        still_focused,
-        &mut 0usize,
-    );
-    if cancelled {
+        &mut tick,
+    ) == WalkStop::Cancelled
+    {
         return Ok(None);
     }
+    let window_elements = elements.len();
+    if let Some(menubar_val) = copy_attr(app.as_ref(), "AXMenuBar") {
+        let menubar = menubar_val.as_CFTypeRef() as AXUIElementRef;
+        if !menubar.is_null() {
+            let menubar_plan = WalkPlan {
+                depth_cap: MENUBAR_DEPTH,
+                max_elements: MAX_ELEMENTS,
+                prefer_viewport_subset: false,
+                child_scan_cap: usize::MAX,
+                window: None,
+            };
+            if walk_levels(
+                menubar,
+                &menubar_plan,
+                &mut elements,
+                &mut max_depth,
+                &mut deferred,
+                deadline,
+                &mut tick,
+            ) == WalkStop::Cancelled
+            {
+                return Ok(None);
+            }
+        }
+    }
+    resolve_labels(&mut elements);
     let elapsed_ms = start.elapsed().as_millis();
     Ok(Some(Walk {
         pid,
@@ -789,64 +1208,11 @@ unsafe fn deepen_inner(
         max_depth,
         elapsed_ms,
         truncated: Instant::now() >= deadline,
+        deferred,
+        window_elements,
         manual_ax_result,
+        enhanced_ax_result,
     }))
-}
-
-/// Full-depth recursion for phase 2, checking focus every `FOCUS_CHECK_EVERY`
-/// elements and streaming progress. Returns `true` if it stopped because the
-/// user left the window.
-#[allow(clippy::too_many_arguments)]
-unsafe fn visit_deepen(
-    el: AXUIElementRef,
-    depth: u32,
-    out: &mut Vec<AxElement>,
-    max_depth: &mut u32,
-    deadline: Instant,
-    tx: &std::sync::mpsc::Sender<DeepenMsg>,
-    still_focused: &dyn Fn() -> bool,
-    since_check: &mut usize,
-) -> bool {
-    const FOCUS_CHECK_EVERY: usize = 250;
-
-    if out.len() >= MAX_ELEMENTS || Instant::now() >= deadline {
-        return false; // truncated, not cancelled
-    }
-    *since_check += 1;
-    if *since_check >= FOCUS_CHECK_EVERY {
-        *since_check = 0;
-        let _ = tx.send(DeepenMsg::Progress(out.len()));
-        if !still_focused() {
-            return true;
-        }
-    }
-    if depth > *max_depth {
-        *max_depth = depth;
-    }
-
-    let role = attr_string(el, kAXRoleAttribute).unwrap_or_else(|| "<no role>".to_string());
-    let (name, name_source) = resolve_name(el);
-    let had_own_name = name.is_some();
-    let my_idx = out.len();
-    let pos = attr_pair(el, kAXPositionAttribute, kAXValueTypeCGPoint);
-    let size = attr_pair(el, kAXSizeAttribute, kAXValueTypeCGSize);
-    let frame = match (pos, size) {
-        (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
-        _ => None,
-    };
-    out.push(AxElement { role, name, name_source, frame, depth, name_is_visible: false });
-
-    if depth >= MAX_DEPTH {
-        resolve_label(out, my_idx, had_own_name);
-        return false;
-    }
-    for child in children(el) {
-        if visit_deepen(child.as_ref(), depth + 1, out, max_depth, deadline, tx, still_focused, since_check) {
-            return true;
-        }
-    }
-    resolve_label(out, my_idx, had_own_name);
-    false
 }
 
 /// Human-readable form of an `AXError` from `enable_manual_accessibility`.
@@ -867,12 +1233,23 @@ mod tests {
     use super::*;
 
     fn el(role: &str, name: Option<&str>, source: Option<&'static str>, depth: u32) -> AxElement {
+        kid(role, name, source, depth, None)
+    }
+
+    fn kid(
+        role: &str,
+        name: Option<&str>,
+        source: Option<&'static str>,
+        depth: u32,
+        parent: Option<usize>,
+    ) -> AxElement {
         AxElement {
             role: role.to_string(),
             name: name.map(str::to_string),
             name_source: source,
             frame: None,
             depth,
+            parent,
             name_is_visible: false,
         }
     }
@@ -881,11 +1258,11 @@ mod tests {
     fn a_row_borrows_the_text_printed_inside_it() {
         // An Explorer row shows "replay.rs" but claims no name of its own.
         let out = vec![
-            el("AXRow", None, None, 3),
-            el("AXCell", None, None, 4),
-            el("AXStaticText", Some("replay.rs"), Some("AXValue"), 5),
+            kid("AXRow", None, None, 3, None),
+            kid("AXCell", None, None, 4, Some(0)),
+            kid("AXStaticText", Some("replay.rs"), Some("AXValue"), 5, Some(1)),
         ];
-        assert_eq!(borrowed_static_text(&out, 0).as_deref(), Some("replay.rs"));
+        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0).as_deref(), Some("replay.rs"));
     }
 
     #[test]
@@ -894,16 +1271,61 @@ mod tests {
         // someone else — taking its text would label the row with its
         // neighbour's name.
         let out = vec![
-            el("AXRow", None, None, 3),
-            el("AXStaticText", Some("next row"), Some("AXValue"), 3),
+            kid("AXRow", None, None, 3, None),
+            kid("AXStaticText", Some("next row"), Some("AXValue"), 3, None),
         ];
-        assert_eq!(borrowed_static_text(&out, 0), None);
+        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0), None);
+    }
+
+    #[test]
+    fn a_row_borrows_its_own_text_when_the_walk_is_in_level_order() {
+        // Breadth-first: every depth-3 element is laid down before any depth-4
+        // one, so a row's subtree is scattered through `out` rather than
+        // sitting immediately after it. Borrowing by array adjacency reads the
+        // *next row's* text here — a file labelled with its neighbour's name.
+        let out = vec![
+            kid("AXRow", None, None, 3, None),          // 0
+            kid("AXRow", None, None, 3, None),          // 1
+            kid("AXCell", None, None, 4, Some(0)),      // 2
+            kid("AXCell", None, None, 4, Some(1)),      // 3
+            kid("AXStaticText", Some("replay.rs"), Some("AXValue"), 5, Some(2)), // 4
+            kid("AXStaticText", Some("engine.rs"), Some("AXValue"), 5, Some(3)), // 5
+        ];
+        let kids = child_map(&out);
+        assert_eq!(borrowed_static_text(&out, &kids, 0).as_deref(), Some("replay.rs"));
+        assert_eq!(borrowed_static_text(&out, &kids, 1).as_deref(), Some("engine.rs"));
+    }
+
+    #[test]
+    fn borrowing_takes_the_first_text_in_document_order_not_index_order() {
+        // Level order puts a deep text at a lower index than a shallow one, so
+        // "first" has to mean first in the tree, not first in the array.
+        let out = vec![
+            kid("AXRow", None, None, 0, None),                                   // 0
+            kid("AXGroup", None, None, 1, Some(0)),                              // 1
+            kid("AXStaticText", Some("second"), Some("AXValue"), 1, Some(0)),    // 2
+            kid("AXStaticText", Some("first"), Some("AXValue"), 2, Some(1)),     // 3
+        ];
+        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn text_far_below_an_element_is_not_its_label() {
+        // MAX_DEPTH_BELOW: past this the text belongs to something nested
+        // inside, not to this element.
+        let mut out = vec![kid("AXRow", None, None, 0, None)];
+        for d in 1..=(MAX_DEPTH_BELOW + 1) {
+            out.push(kid("AXGroup", None, None, d, Some(out.len() - 1)));
+        }
+        let last = out.len() - 1;
+        out.push(kid("AXStaticText", Some("too deep"), Some("AXValue"), MAX_DEPTH_BELOW + 2, Some(last)));
+        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0), None);
     }
 
     #[test]
     fn an_element_with_no_descendants_borrows_nothing() {
         let out = vec![el("AXButton", None, None, 2)];
-        assert_eq!(borrowed_static_text(&out, 0), None);
+        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0), None);
     }
 
     fn sized(role: &str, name: &str, width: f64) -> AxElement {
@@ -913,6 +1335,7 @@ mod tests {
             name_source: Some("AXTitle"),
             frame: Some((0.0, 0.0, width, 24.0)),
             depth: 1,
+            parent: None,
             name_is_visible: false,
         }
     }
@@ -956,6 +1379,45 @@ mod tests {
         assert!(!decide_name_visible(&el, false));
     }
 
+    fn boxed(role: &str, name: &str, w: f64, h: f64) -> AxElement {
+        AxElement {
+            role: role.to_string(),
+            name: Some(name.to_string()),
+            name_source: Some("AXTitle"),
+            frame: Some((0.0, 0.0, w, h)),
+            depth: 1,
+            parent: None,
+            name_is_visible: false,
+        }
+    }
+
+    #[test]
+    fn a_square_icon_button_is_not_self_labelling_however_short_its_name() {
+        // VS Code's "Manage" gear: a 48px square whose name is six characters,
+        // so a width-only test ("could that box hold the word?") says yes and
+        // leaves the icon with no badge and no way to see it exists. Its
+        // neighbours escaped only because their names carry a keybinding and
+        // are long enough to fail the width test by accident.
+        assert!(!decide_name_visible(&boxed("AXButton", "Manage", 48.0, 48.0), false));
+    }
+
+    #[test]
+    fn a_wide_flat_button_still_reads_as_printing_its_label() {
+        // The other shape: much wider than tall is a control with a word in it.
+        assert!(decide_name_visible(&boxed("AXButton", "Save", 80.0, 24.0), false));
+    }
+
+    #[test]
+    fn a_keybinding_suffix_does_not_break_the_match_with_on_screen_text() {
+        // "Problems (⇧⌘M)" is drawn as "Problems". The containment rule is
+        // right; comparing a char count against a byte length is not — the
+        // glyphs are three bytes each, so the name looked half again as long
+        // as it is and the evidence was discarded.
+        assert!(same_label("Problems (⇧⌘M)", "Problems"));
+        assert!(same_label("Output (⇧⌘U)", "Output"));
+        assert!(same_label("Ports (⇧⌘P)", "Ports"));
+    }
+
     #[test]
     fn icon_font_glyphs_are_not_readable_text() {
         // VS Code publishes file-type icons as static text in the private use
@@ -990,5 +1452,85 @@ mod tests {
         // icon un-badged and unreachable.
         assert!(!same_label("Source Control (⌃⇧G) - 4", "4"));
         assert!(!same_label("Extensions (⇧⌘X) - 1 required", "1"));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn attrs() -> RawAttrs {
+        RawAttrs::default()
+    }
+
+    #[test]
+    fn name_follows_the_title_description_value_help_priority() {
+        let a = RawAttrs {
+            title: Some("Send".into()),
+            description: Some("Send the message".into()),
+            value: Some("value".into()),
+            help: Some("help".into()),
+            ..attrs()
+        };
+        assert_eq!(a.name(), (Some("Send".to_string()), Some("AXTitle")));
+    }
+
+    #[test]
+    fn name_falls_through_to_each_lower_attribute_in_turn() {
+        let a = RawAttrs { description: Some("Archive".into()), ..attrs() };
+        assert_eq!(a.name(), (Some("Archive".to_string()), Some("AXDescription")));
+
+        let a = RawAttrs { value: Some("replay.rs".into()), ..attrs() };
+        assert_eq!(a.name(), (Some("replay.rs".to_string()), Some("AXValue")));
+
+        let a = RawAttrs { help: Some("Reload this page".into()), ..attrs() };
+        assert_eq!(a.name(), (Some("Reload this page".to_string()), Some("AXHelp")));
+    }
+
+    #[test]
+    fn a_whitespace_only_attribute_is_treated_as_absent() {
+        // The one-attribute-at-a-time path trimmed inside `attr_string`, so a
+        // padded-but-empty AXTitle fell through. Batching must not regress that.
+        let a = RawAttrs {
+            title: Some("   ".into()),
+            description: Some("Archive".into()),
+            ..attrs()
+        };
+        assert_eq!(a.name(), (Some("Archive".to_string()), Some("AXDescription")));
+    }
+
+    #[test]
+    fn a_name_keeps_its_meaning_but_loses_surrounding_whitespace() {
+        let a = RawAttrs { title: Some("  Send  ".into()), ..attrs() };
+        assert_eq!(a.name(), (Some("Send".to_string()), Some("AXTitle")));
+    }
+
+    #[test]
+    fn an_element_with_no_usable_attribute_has_no_name() {
+        let a = RawAttrs { title: Some(" ".into()), value: Some("".into()), ..attrs() };
+        assert_eq!(a.name(), (None, None));
+    }
+
+    #[test]
+    fn position_and_size_combine_into_a_frame() {
+        let a = RawAttrs { position: Some((10.0, 20.0)), size: Some((100.0, 30.0)), ..attrs() };
+        assert_eq!(a.frame(), Some((10.0, 20.0, 100.0, 30.0)));
+    }
+
+    #[test]
+    fn a_half_reported_geometry_yields_no_frame() {
+        // Containers routinely publish one and not the other; a frame built
+        // from half the truth would prune the wrong subtrees.
+        let a = RawAttrs { position: Some((10.0, 20.0)), ..attrs() };
+        assert_eq!(a.frame(), None);
+        let a = RawAttrs { size: Some((100.0, 30.0)), ..attrs() };
+        assert_eq!(a.frame(), None);
+    }
+
+    #[test]
+    fn a_missing_role_reads_as_no_role() {
+        assert_eq!(attrs().role(), "<no role>");
+        let a = RawAttrs { role: Some("AXButton".into()), ..attrs() };
+        assert_eq!(a.role(), "AXButton");
     }
 }

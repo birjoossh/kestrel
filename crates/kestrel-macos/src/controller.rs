@@ -118,6 +118,38 @@ impl Controller {
         }
     }
 
+    /// Swap in the deeper target set from the background pass (PRD §11.7
+    /// phase 2). Returns whether the swap happened.
+    ///
+    /// Refused while anything is typed. Synthetic codes are assigned
+    /// positionally, so a longer element list renames them — re-labelling under
+    /// a half-typed label would leave the same remaining keystrokes pointing at
+    /// a different element, and land the click somewhere the user never chose.
+    /// A bare `/` commits the user to nothing, so that still swaps.
+    pub fn retarget(&mut self, targets: Vec<Target>) -> bool {
+        if !self.buffer.is_empty() {
+            return false;
+        }
+        let sources: Vec<ElementSources> = targets
+            .iter()
+            .map(|t| ElementSources {
+                accessible_name: t.name.clone(),
+                visible_text: None,
+                ocr_text: None,
+            })
+            .collect();
+        self.session = HintSession::build(sources);
+        self.labels = self.session.labels.iter().map(|l| l.text.clone()).collect();
+        self.targets = targets;
+        // An empty query still carries state — the `/` prompt's match count —
+        // so rebuild it against the new index rather than dropping it.
+        self.search = match self.input_mode {
+            InputMode::Search => Some(self.session.search_ranked("")),
+            InputMode::Label => None,
+        };
+        true
+    }
+
     pub fn mode(&self) -> Mode {
         self.fsm.current()
     }
@@ -560,6 +592,33 @@ mod tests {
     }
 
     #[test]
+    fn a_self_labelling_target_stays_reachable_without_a_badge() {
+        // Not painting over a control the user can already read must not make
+        // it un-hintable: it stays in the namespace, `/` still finds it, and it
+        // is drawn once it becomes the match Enter would commit — otherwise the
+        // user cannot see where the click will land.
+        let mut c = Controller::enter(targets());
+        assert!(c.labels().contains(&"Send".to_string()));
+
+        c.on_char('/');
+        for ch in "Send".chars() {
+            c.on_char(ch);
+        }
+        let status = c.status().unwrap();
+        assert_eq!(status.total, 1);
+        assert_eq!(status.target, Some("Send"));
+
+        let hint = &c.hints()[0];
+        assert!(!hint.needs_badge, "Send reads its own name");
+        assert!(hint.is_current, "and is still drawn as the committed match");
+
+        assert_eq!(
+            c.on_enter(),
+            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
+        );
+    }
+
+    #[test]
     fn only_elements_the_user_cannot_read_need_a_badge() {
         let c = Controller::enter(targets());
         let hints = c.hints();
@@ -648,5 +707,83 @@ mod tests {
             action,
             Action::Activate { label: code, frame: Some((80.0, 0.0, 10.0, 10.0)) }
         );
+    }
+}
+
+#[cfg(test)]
+mod retarget_tests {
+    use super::*;
+
+    fn shallow() -> Vec<Target> {
+        vec![Target { name: Some("Compose".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true }]
+    }
+
+    /// What phase 2 finds once it gets past the phase-1 budget: the same
+    /// elements plus everything the fast pass never reached.
+    fn deep() -> Vec<Target> {
+        vec![
+            Target { name: Some("Compose".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target { name: Some("Primary".into()), frame: Some((20.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target { name: Some("Promotions".into()), frame: Some((40.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+        ]
+    }
+
+    #[test]
+    fn an_idle_session_takes_the_deeper_index() {
+        let mut c = Controller::enter(shallow());
+        assert!(c.retarget(deep()));
+        assert_eq!(c.labels(), ["Compose", "Primary", "Promotions"]);
+    }
+
+    #[test]
+    fn a_target_only_phase_two_found_becomes_searchable() {
+        // The Gmail failure: "Primary" is plainly on screen but the fast pass
+        // never reached it, so `/Primary` reported 0/0.
+        let mut c = Controller::enter(shallow());
+        c.on_char('/');
+        for ch in "Primary".chars() {
+            c.on_char(ch);
+        }
+        assert_eq!(c.status().unwrap().total, 0);
+
+        let mut c = Controller::enter(shallow());
+        c.retarget(deep());
+        c.on_char('/');
+        for ch in "Primary".chars() {
+            c.on_char(ch);
+        }
+        let status = c.status().unwrap();
+        assert_eq!(status.total, 1);
+        assert_eq!(status.target, Some("Primary"));
+    }
+
+    #[test]
+    fn a_half_typed_label_blocks_the_swap() {
+        // Synthetic codes are assigned positionally, so a deeper index renames
+        // them. Swapping under a half-typed label would point the same
+        // keystrokes at a different element — a click landing somewhere the
+        // user did not choose.
+        let mut c = Controller::enter(shallow());
+        c.on_char('C');
+        assert!(!c.retarget(deep()));
+        assert_eq!(c.labels(), ["Compose"]);
+    }
+
+    #[test]
+    fn a_half_typed_search_query_blocks_the_swap() {
+        let mut c = Controller::enter(shallow());
+        c.on_char('/');
+        c.on_char('C');
+        assert!(!c.retarget(deep()));
+        assert_eq!(c.labels(), ["Compose"]);
+    }
+
+    #[test]
+    fn the_bare_search_prompt_still_allows_the_swap() {
+        // `/` with nothing typed after it commits the user to nothing.
+        let mut c = Controller::enter(shallow());
+        c.on_char('/');
+        assert!(c.retarget(deep()));
+        assert_eq!(c.labels(), ["Compose", "Primary", "Promotions"]);
     }
 }

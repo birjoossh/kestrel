@@ -155,7 +155,7 @@ pub fn run(delay_secs: u64) {
         }
     };
     let pid = visible.pid;
-    let deferred = ax::LAST_VISIBLE_DEFERRED.load(std::sync::atomic::Ordering::Relaxed);
+    let deferred = visible.deferred;
     report(&visible, "PHASE 1 — visible pass (interact now)", false);
     println!(
         "\n  {deferred} subtree(s) deferred to the background deepening pass.\n"
@@ -227,9 +227,14 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
         }
     );
     println!(
-        "AXManualAccessibility: {}",
+        "AXManualAccessibility:   {}",
         ax::ax_error_str(walk.manual_ax_result)
     );
+    println!(
+        "AXEnhancedUserInterface: {}",
+        ax::ax_error_str(walk.enhanced_ax_result)
+    );
+    println!("window elements: {} (rest is menu bar)", walk.window_elements);
 
     let named_all = all.iter().filter(|e| e.name.is_some()).count();
 
@@ -356,11 +361,13 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
             menu_fraction,
             walk.max_depth
         );
-        if walk.manual_ax_result != 0 {
+        if walk.manual_ax_result != 0 && walk.enhanced_ax_result != 0 {
             println!(
-                "            AXManualAccessibility was rejected ({}), which is the \
-                 known Electron/Chromium signature (PRD §14 R1).",
-                ax::ax_error_str(walk.manual_ax_result)
+                "            Both accessibility switches were rejected (manual: {}, \
+                 enhanced: {}), which is the known Electron/Chromium signature \
+                 (PRD §14 R1).",
+                ax::ax_error_str(walk.manual_ax_result),
+                ax::ax_error_str(walk.enhanced_ax_result)
             );
         } else {
             println!(
