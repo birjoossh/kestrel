@@ -19,14 +19,19 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont, NSScreen,
-    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSScreen, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_quartz_core::CALayer;
+
+use crate::cheatsheet;
 
 /// One label to paint: what it says, and the on-screen rectangle of the element
 /// it belongs to (AX coordinates, top-left origin).
@@ -84,12 +89,26 @@ const PANEL_RADIUS: f64 = 12.0;
 const PANEL_QUERY_SIZE: f64 = 18.0;
 const PANEL_META_SIZE: f64 = 12.0;
 
+/// Key banner (see [`crate::cheatsheet`]). Top-centre, clear of the menu bar
+/// and of the status panel at the bottom, so the two never overlap.
+const HELP_TOP_INSET: f64 = 44.0;
+const HELP_PAD: f64 = 16.0;
+const HELP_COL_GAP: f64 = 28.0;
+const HELP_KEY_GAP: f64 = 10.0;
+const HELP_TITLE_H: f64 = 22.0;
+const HELP_ROW_H: f64 = 18.0;
+const HELP_FOOT_H: f64 = 20.0;
+const HELP_SIZE: f64 = 11.0;
+const HELP_FOOT_SIZE: f64 = 10.0;
+
 /// The status panel's contents. `None` hides it entirely — an empty query has
 /// nothing to say, and a panel showing nothing is just clutter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Status {
     /// True after `/`: shows a `/` sigil rather than `›`.
     pub searching: bool,
+    /// True after `;`: shows a `;` sigil — `⏎` moves the pointer, no click.
+    pub pointing: bool,
     pub query: String,
     pub position: usize,
     pub total: usize,
@@ -115,7 +134,10 @@ fn layered_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
 fn primary_screen_frame(mtm: MainThreadMarker) -> NSRect {
     NSScreen::mainScreen(mtm)
         .map(|s| s.frame())
-        .unwrap_or(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)))
+        .unwrap_or(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(1440.0, 900.0),
+        ))
 }
 
 /// AX rect (top-left origin, y down) -> AppKit rect (bottom-left origin, y up).
@@ -155,7 +177,13 @@ impl Overlay {
     }
 
     /// Replace everything drawn — badges and panel — in one pass.
-    fn set_contents(&self, mtm: MainThreadMarker, labels: &[HintLabel], status: Option<&Status>) {
+    fn set_contents(
+        &self,
+        mtm: MainThreadMarker,
+        labels: &[HintLabel],
+        status: Option<&Status>,
+        help: bool,
+    ) {
         let screen = primary_screen_frame(mtm);
         let content = NSView::initWithFrame(NSView::alloc(mtm), screen);
 
@@ -177,6 +205,9 @@ impl Overlay {
 
         if let Some(status) = status {
             content.addSubview(&make_panel(mtm, screen, status));
+        }
+        if help {
+            content.addSubview(&make_help_banner(mtm, screen));
         }
 
         self.window.setContentView(Some(&content));
@@ -208,6 +239,9 @@ fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSVie
             Style::Normal => NSColor::labelColor(),
         },
     );
+    if style == Style::Normal {
+        paint_rainbow(&field);
+    }
     field.sizeToFit();
     let text_size = field.frame().size;
 
@@ -230,23 +264,73 @@ fn make_badge(mtm: MainThreadMarker, text: &str, style: Style) -> Retained<NSVie
         {
             match style {
                 Style::Current => {
-                    layer.setBackgroundColor(Some(&NSColor::controlAccentColor().CGColor()));
+                    set_layer_fill(mtm, &layer, &NSColor::controlAccentColor());
                 }
                 Style::Normal => {
                     // No border: a hairline around forty chips reads as forty
                     // boxes drawn over the interface. The fill alone is enough
                     // separation at this size.
-                    layer.setBackgroundColor(Some(
-                        &NSColor::windowBackgroundColor()
-                            .colorWithAlphaComponent(BADGE_ALPHA)
-                            .CGColor(),
-                    ));
+                    set_layer_fill(
+                        mtm,
+                        &layer,
+                        &NSColor::windowBackgroundColor().colorWithAlphaComponent(BADGE_ALPHA),
+                    );
                 }
             }
         }
     }
 
     chip
+}
+
+/// Colour a label's text one letter at a time, cycling through the spectrum.
+///
+/// System colours, so each hue stays legible in both Light and Dark mode.
+fn paint_rainbow(field: &NSTextField) {
+    let hues = [
+        NSColor::systemRedColor(),
+        NSColor::systemOrangeColor(),
+        NSColor::systemYellowColor(),
+        NSColor::systemGreenColor(),
+        NSColor::systemBlueColor(),
+        NSColor::systemPurpleColor(),
+    ];
+    let text = field.stringValue();
+    let rainbow =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &text);
+    let all = NSRange::new(0, text.length());
+    let mut at = 0;
+    unsafe {
+        if let Some(font) = field.font() {
+            rainbow.addAttribute_value_range(NSFontAttributeName, &font, all);
+        }
+        // Ranges are in UTF-16 units; step per character so a letter outside
+        // the BMP gets one colour, not two halves.
+        for (i, ch) in text.to_string().chars().enumerate() {
+            let len = ch.len_utf16();
+            rainbow.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                &hues[i % hues.len()],
+                NSRange::new(at, len),
+            );
+            at += len;
+        }
+    }
+    field.setAttributedStringValue(&rainbow);
+}
+
+/// Fill a layer with a semantic colour, resolved for the user's appearance.
+///
+/// A `CGColor` is a fixed snapshot: `NSColor::CGColor()` resolves a dynamic
+/// colour against the *current drawing* appearance, which outside a draw pass
+/// is the light default. The text on top resolves `labelColor` at draw time
+/// against the real (possibly dark) appearance — so in Dark mode the chip came
+/// out light-mode white under dark-mode white text. Resolve both the same way.
+fn set_layer_fill(mtm: MainThreadMarker, layer: &CALayer, color: &NSColor) {
+    let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+    appearance.performAsCurrentDrawingAppearance(&RcBlock::new(|| {
+        layer.setBackgroundColor(Some(&color.CGColor()));
+    }));
 }
 
 /// The status panel: one row, read at a glance.
@@ -258,29 +342,39 @@ fn make_panel(mtm: MainThreadMarker, screen: NSRect, status: &Status) -> Retaine
     let x = screen.origin.x + (screen.size.width - PANEL_W) / 2.0;
     let y = screen.origin.y + PANEL_BOTTOM_INSET;
     let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(PANEL_W, PANEL_H));
-
-    let panel = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-    panel.setMaterial(NSVisualEffectMaterial::HUDWindow);
-    panel.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    panel.setState(NSVisualEffectState::Active);
-    panel.setWantsLayer(true);
-    if let Some(layer) = panel.layer() {
-        layer.setCornerRadius(PANEL_RADIUS);
-        layer.setMasksToBounds(true);
-    }
+    let panel = hud(mtm, frame);
 
     let centred = |h: f64| (PANEL_H - h) / 2.0;
 
     // Left: mode sigil, then the query. The sigil takes the accent colour —
     // it is the one thing that says which mode you are in.
-    let sigil = if status.searching { "/" } else { "›" };
-    let sigil_field = label(mtm, sigil, mono(PANEL_QUERY_SIZE, 0.3), NSColor::controlAccentColor());
+    let sigil = if status.pointing {
+        ";"
+    } else if status.searching {
+        "/"
+    } else {
+        "›"
+    };
+    let sigil_field = label(
+        mtm,
+        sigil,
+        mono(PANEL_QUERY_SIZE, 0.3),
+        NSColor::controlAccentColor(),
+    );
     sigil_field.sizeToFit();
     let sigil_w = sigil_field.frame().size.width;
-    sigil_field.setFrameOrigin(NSPoint::new(PANEL_PAD, centred(sigil_field.frame().size.height)));
+    sigil_field.setFrameOrigin(NSPoint::new(
+        PANEL_PAD,
+        centred(sigil_field.frame().size.height),
+    ));
     panel.addSubview(&sigil_field);
 
-    let query_field = label(mtm, &status.query, mono(PANEL_QUERY_SIZE, 0.0), NSColor::labelColor());
+    let query_field = label(
+        mtm,
+        &status.query,
+        mono(PANEL_QUERY_SIZE, 0.0),
+        NSColor::labelColor(),
+    );
     query_field.sizeToFit();
     query_field.setFrameOrigin(NSPoint::new(
         PANEL_PAD + sigil_w + 10.0,
@@ -298,7 +392,12 @@ fn make_panel(mtm: MainThreadMarker, screen: NSRect, status: &Status) -> Retaine
     let mut right = PANEL_W - PANEL_PAD;
 
     if let Some(target) = &status.target {
-        let t = label(mtm, &truncate(target, 30), sans(PANEL_META_SIZE), NSColor::secondaryLabelColor());
+        let t = label(
+            mtm,
+            &truncate(target, 30),
+            sans(PANEL_META_SIZE),
+            NSColor::secondaryLabelColor(),
+        );
         t.sizeToFit();
         right -= t.frame().size.width;
         t.setFrameOrigin(NSPoint::new(right, centred(t.frame().size.height)));
@@ -307,11 +406,142 @@ fn make_panel(mtm: MainThreadMarker, screen: NSRect, status: &Status) -> Retaine
     }
 
     let count = format!("{}/{}", status.position, status.total);
-    let c = label(mtm, &count, mono(PANEL_META_SIZE, 0.0), NSColor::tertiaryLabelColor());
+    let c = label(
+        mtm,
+        &count,
+        mono(PANEL_META_SIZE, 0.0),
+        NSColor::tertiaryLabelColor(),
+    );
     c.sizeToFit();
     right -= c.frame().size.width;
     c.setFrameOrigin(NSPoint::new(right, centred(c.frame().size.height)));
     panel.addSubview(&c);
+
+    Retained::into_super(panel)
+}
+
+/// A rounded panel on the HUD material AppKit uses for its own floating
+/// overlays, so it picks up the system blur, vibrancy and appearance for free.
+fn hud(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSVisualEffectView> {
+    let panel = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    panel.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    panel.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    panel.setState(NSVisualEffectState::Active);
+    panel.setWantsLayer(true);
+    if let Some(layer) = panel.layer() {
+        layer.setCornerRadius(PANEL_RADIUS);
+        layer.setMasksToBounds(true);
+    }
+    panel
+}
+
+/// The key banner: one column per [`cheatsheet::Section`], keys on the left in
+/// monospace, what they do beside them, and the footnote along the bottom.
+///
+/// Fields are built first and measured, then placed, so each column is exactly
+/// as wide as its longest row rather than a guessed fixed width.
+fn make_help_banner(mtm: MainThreadMarker, screen: NSRect) -> Retained<NSView> {
+    struct Column {
+        title: Retained<NSTextField>,
+        rows: Vec<(Retained<NSTextField>, Retained<NSTextField>)>,
+        key_w: f64,
+        width: f64,
+    }
+
+    let measured = |f: Retained<NSTextField>| {
+        f.sizeToFit();
+        f
+    };
+    let columns: Vec<Column> = cheatsheet::SECTIONS
+        .iter()
+        .map(|s| {
+            let title = measured(label(
+                mtm,
+                s.title,
+                NSFont::systemFontOfSize_weight(HELP_SIZE, 0.3),
+                NSColor::controlAccentColor(),
+            ));
+            let rows: Vec<_> = s
+                .rows
+                .iter()
+                .map(|(keys, action)| {
+                    (
+                        measured(label(
+                            mtm,
+                            keys,
+                            mono(HELP_SIZE, 0.23),
+                            NSColor::labelColor(),
+                        )),
+                        measured(label(
+                            mtm,
+                            action,
+                            sans(HELP_SIZE),
+                            NSColor::secondaryLabelColor(),
+                        )),
+                    )
+                })
+                .collect();
+            let key_w = rows
+                .iter()
+                .map(|(k, _)| k.frame().size.width)
+                .fold(0.0, f64::max);
+            let act_w = rows
+                .iter()
+                .map(|(_, a)| a.frame().size.width)
+                .fold(0.0, f64::max);
+            let width = (key_w + HELP_KEY_GAP + act_w).max(title.frame().size.width);
+            Column {
+                title,
+                rows,
+                key_w,
+                width,
+            }
+        })
+        .collect();
+
+    let foot = measured(label(
+        mtm,
+        cheatsheet::FOOTNOTE,
+        sans(HELP_FOOT_SIZE),
+        NSColor::tertiaryLabelColor(),
+    ));
+
+    let max_rows = columns.iter().map(|c| c.rows.len()).max().unwrap_or(0);
+    let cols_w = columns.iter().map(|c| c.width).sum::<f64>()
+        + HELP_COL_GAP * columns.len().saturating_sub(1) as f64;
+    let w = cols_w.max(foot.frame().size.width) + HELP_PAD * 2.0;
+    let h = HELP_PAD * 2.0 + HELP_TITLE_H + max_rows as f64 * HELP_ROW_H + HELP_FOOT_H;
+
+    let x = screen.origin.x + ((screen.size.width - w) / 2.0).max(0.0);
+    let y = screen.origin.y + screen.size.height - HELP_TOP_INSET - h;
+    let panel = hud(mtm, NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
+
+    // AppKit y grows upward, so rows are placed down from the top edge.
+    let in_row =
+        |f: &NSTextField, top: f64, row_h: f64| top - row_h + (row_h - f.frame().size.height) / 2.0;
+    let mut left = HELP_PAD;
+    for col in &columns {
+        let top = h - HELP_PAD;
+        col.title
+            .setFrameOrigin(NSPoint::new(left, in_row(&col.title, top, HELP_TITLE_H)));
+        panel.addSubview(&col.title);
+        for (i, (keys, action)) in col.rows.iter().enumerate() {
+            let row_top = top - HELP_TITLE_H - i as f64 * HELP_ROW_H;
+            keys.setFrameOrigin(NSPoint::new(left, in_row(keys, row_top, HELP_ROW_H)));
+            action.setFrameOrigin(NSPoint::new(
+                left + col.key_w + HELP_KEY_GAP,
+                in_row(action, row_top, HELP_ROW_H),
+            ));
+            panel.addSubview(keys);
+            panel.addSubview(action);
+        }
+        left += col.width + HELP_COL_GAP;
+    }
+    foot.setFrameOrigin(NSPoint::new(
+        HELP_PAD,
+        in_row(&foot, HELP_PAD + HELP_FOOT_H, HELP_FOOT_H),
+    ));
+    panel.addSubview(&foot);
 
     Retained::into_super(panel)
 }
@@ -374,25 +604,21 @@ fn on_main<F: FnOnce(MainThreadMarker) + Send + 'static>(f: F) {
 #[link(name = "System", kind = "dylib")]
 extern "C" {
     static _dispatch_main_q: std::ffi::c_void;
-    fn dispatch_async_f(
-        queue: *mut c_void,
-        context: *mut c_void,
-        work: extern "C" fn(*mut c_void),
-    );
+    fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
 
 fn dispatch_get_main_queue() -> *mut c_void {
     unsafe { &_dispatch_main_q as *const _ as *mut c_void }
 }
 
-/// Paint `labels` plus the status panel and bring the overlay up. Safe to call
-/// from any thread.
-pub fn show(labels: Vec<HintLabel>, status: Option<Status>) {
+/// Paint `labels` plus the status panel — and, with `help`, the key banner —
+/// and bring the overlay up. Safe to call from any thread.
+pub fn show(labels: Vec<HintLabel>, status: Option<Status>, help: bool) {
     on_main(move |mtm| {
         OVERLAY.with(|cell| {
             let mut slot = cell.borrow_mut();
             let overlay = slot.get_or_insert_with(|| Overlay::new(mtm));
-            overlay.set_contents(mtm, &labels, status.as_ref());
+            overlay.set_contents(mtm, &labels, status.as_ref(), help);
             overlay.show();
         });
     });

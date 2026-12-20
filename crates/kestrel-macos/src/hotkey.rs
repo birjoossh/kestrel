@@ -38,7 +38,7 @@ use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopSourceRef,
 };
 
-use crate::ax::{self, DeepenMsg, Walk};
+use crate::ax::{self, DeepenMsg, ScreenWalk, Walk};
 use crate::controller::{Action, Controller, Target};
 use crate::dispatch;
 use crate::overlay::{self, HintLabel, Style};
@@ -153,7 +153,7 @@ impl Key {
 enum Msg {
     Key(Key),
     /// An enumeration finished (or failed).
-    Walked(Box<Result<Walk, String>>),
+    Walked(Box<Result<ScreenWalk, String>>),
     /// The background pass finished the tree the fast pass could not (PRD
     /// §11.7 phase 2). Carries the generation it was started for, so a walk
     /// that outlived its session is discarded rather than applied.
@@ -170,8 +170,7 @@ extern "C" fn tap_callback(
 ) -> CGEventRef {
     // The OS hands us this when it has switched the tap off. Re-arm in place;
     // it is a single cheap call.
-    if etype == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || etype == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    if etype == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || etype == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
         let tap = TAP.load(Ordering::Relaxed);
         if tap != 0 {
@@ -231,7 +230,9 @@ unsafe fn event_char(event: CGEventRef) -> Option<char> {
 enum Session {
     Ambient,
     /// Enumeration in flight. Keys typed meanwhile are buffered, not lost.
-    Arming { pending: Vec<Key> },
+    Arming {
+        pending: Vec<Key>,
+    },
     Hint(Box<Controller>),
     Suspended,
 }
@@ -281,7 +282,11 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
                             key.alt,
                             key.cmd,
                             key.ctrl,
-                            if key.is_activation() { "  <ACTIVATION>" } else { "" }
+                            if key.is_activation() {
+                                "  <ACTIVATION>"
+                            } else {
+                                ""
+                            }
                         );
                     }
                     on_key(session, key, &tx)
@@ -292,7 +297,11 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
                             "[kestrel] {} walked -> {}",
                             state_name(&session),
                             match result.as_ref() {
-                                Ok(w) => format!("{} elements", w.elements.len()),
+                                Ok(w) => format!(
+                                    "{} elements + {} background windows",
+                                    w.front.elements.len(),
+                                    w.others.len()
+                                ),
                                 Err(e) => format!("error: {e}"),
                             }
                         );
@@ -314,6 +323,9 @@ fn spawn_owner(rx: std::sync::mpsc::Receiver<Msg>, tx: Sender<Msg>) {
         eprintln!("\nkestrel: input channel closed.");
     });
 }
+
+/// Typed after `/`, this search query brings up the key banner.
+const HELP_QUERY: &str = "?h";
 
 /// Push the controller's current hints to the on-screen overlay.
 ///
@@ -337,23 +349,34 @@ fn paint(controller: &Controller) {
             h.frame.map(|f| HintLabel {
                 text: h.text.to_string(),
                 frame: f,
-                style: if h.is_current { Style::Current } else { Style::Normal },
+                style: if h.is_current {
+                    Style::Current
+                } else {
+                    Style::Normal
+                },
             })
         })
         .collect();
+    // The key banner is on request only: search for `?h`.
+    let help = controller
+        .status()
+        .is_some_and(|s| s.searching && s.query == HELP_QUERY);
     let status = controller.status().map(|s| overlay::Status {
         searching: s.searching,
+        pointing: s.pointing,
         query: s.query.to_string(),
         position: s.position,
         total: s.total,
         target: s.target.map(str::to_string),
     });
-    overlay::show(labels, status);
+    overlay::show(labels, status, help);
 }
 
 /// How long to let the interface react to a click before re-reading its tree.
 /// Too short and we index the old state; too long and the refresh feels slow.
 const POST_CLICK_SETTLE_MS: u64 = 350;
+/// How long a background app gets to come forward before the click lands.
+const ACTIVATE_SETTLE_MS: u64 = 150;
 
 /// Say, unmistakably, that the keyboard is the app's again. Without this the
 /// end of a hint session is invisible and the next thing you type silently
@@ -436,7 +459,7 @@ fn leave_hints(note: &str) -> Session {
 fn feed(controller: &mut Controller, key: Key, tx: &Sender<Msg>) -> Option<Session> {
     let action = match key.keycode {
         VK_ESCAPE => controller.on_escape(),
-        VK_RETURN => controller.on_enter(),
+        VK_RETURN => controller.on_enter(key.shift),
         VK_DELETE => controller.on_backspace(),
         VK_TAB => controller.on_tab(key.shift),
         _ => match key.ch {
@@ -454,6 +477,19 @@ fn feed(controller: &mut Controller, key: Key, tx: &Sender<Msg>) -> Option<Sessi
             None
         }
         Action::Dismiss => Some(leave_hints("\n  (dismissed)")),
+        Action::PointAt { label, frame } => {
+            let Some((x, y, w, h)) = frame else {
+                println!("\n  -> \"{label}\" has no screen rectangle; pointer not moved");
+                return Some(leave_hints(""));
+            };
+            // Hints go off so the pointer is the user's again: hover, scroll,
+            // or click with the mouse or Mouse Keys.
+            let session = leave_hints(&format!("\n  -> pointer at {label}"));
+            if let Err(e) = dispatch::move_to(x + w / 2.0, y + h / 2.0) {
+                eprintln!("  pointer move failed: {e}");
+            }
+            Some(session)
+        }
         Action::Activate { label, frame } => {
             let Some(f) = frame else {
                 println!("\n  -> \"{label}\" has no screen rectangle; nothing clicked");
@@ -467,14 +503,22 @@ fn feed(controller: &mut Controller, key: Key, tx: &Sender<Msg>) -> Option<Sessi
             overlay::hide();
             let tx = tx.clone();
             std::thread::spawn(move || {
+                // A hint can sit on a background window. Bring its app
+                // forward first, or the click is spent activating it.
+                let (x, y, w, h) = f;
+                if ax::activate_owner_at((x + w / 2.0, y + h / 2.0)) {
+                    std::thread::sleep(std::time::Duration::from_millis(ACTIVATE_SETTLE_MS));
+                }
                 if let Err(e) = dispatch::click_frame(f) {
                     eprintln!("  click failed: {e}");
                 }
                 // Let the app react before we read the tree back.
                 std::thread::sleep(std::time::Duration::from_millis(POST_CLICK_SETTLE_MS));
-                let _ = tx.send(Msg::Walked(Box::new(ax::walk_visible())));
+                let _ = tx.send(Msg::Walked(Box::new(ax::walk_screen())));
             });
-            Some(Session::Arming { pending: Vec::new() })
+            Some(Session::Arming {
+                pending: Vec::new(),
+            })
         }
     }
 }
@@ -484,22 +528,48 @@ fn begin_arming(tx: &Sender<Msg>) -> Session {
     CAPTURE.store(CAP_CAPTURING, Ordering::Relaxed);
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(Msg::Walked(Box::new(ax::walk_visible())));
+        let _ = tx.send(Msg::Walked(Box::new(ax::walk_screen())));
     });
-    Session::Arming { pending: Vec::new() }
+    Session::Arming {
+        pending: Vec::new(),
+    }
 }
 
 /// Reduce a walk to the elements worth putting a hint on.
+///
+/// A control covered by a window in front of its own is dropped: the user
+/// cannot see it, and clicking its point would hit the window on top.
 fn targets_from(walk: &Walk) -> Vec<Target> {
     walk.elements
         .iter()
-        .filter(|e| is_hintable(&e.role))
-        .filter(|e| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
-        .map(|e| Target {
-            name: e.name.as_deref().and_then(clean_label),
-            frame: e.frame,
-            name_is_visible: e.name_is_visible,
+        .enumerate()
+        .filter(|(i, e)| is_hintable(&e.role) || ax::is_interactive_list_row(&walk.elements, *i))
+        .filter(|(_, e)| matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0))
+        .filter(|(i, _)| !walk.is_occluded(*i))
+        .map(|(_, e)| {
+            let name = e
+                .name
+                .as_deref()
+                .and_then(|n| label_for(n, e.name_is_visible));
+            Target {
+                // A target whose name was rejected falls back to a synthetic
+                // code, and a code nobody can see cannot be typed — so it is
+                // only "visible" if the name it would be found by survived.
+                name_is_visible: e.name_is_visible && name.is_some(),
+                name,
+                frame: e.frame,
+                window: walk.window_number,
+            }
         })
+        .collect()
+}
+
+/// Targets for the whole screen: the focused window first, so it gets the
+/// shortest synthetic codes, then each background window front to back.
+fn screen_targets(screen: &ScreenWalk) -> Vec<Target> {
+    std::iter::once(&screen.front)
+        .chain(&screen.others)
+        .flat_map(targets_from)
         .collect()
 }
 
@@ -531,12 +601,18 @@ fn start_deepening(walk: &Walk, generation: u64, tx: &Sender<Msg>) {
         return;
     }
     let pid = walk.pid;
+    let window_number = walk.window_number;
+    let occluders = walk.occluders.clone();
     let tx = tx.clone();
     std::thread::spawn(move || {
         let rx = ax::spawn_deepen(pid, true);
         for msg in rx {
             match msg {
-                DeepenMsg::Done(walk) => {
+                DeepenMsg::Done(mut walk) => {
+                    // The deeper walk covers the same window; give it the same
+                    // identity so it replaces only that window's targets.
+                    walk.window_number = window_number;
+                    walk.occluders = occluders;
                     let _ = tx.send(Msg::Deepened(generation, walk));
                     return;
                 }
@@ -562,9 +638,14 @@ fn on_deepened(session: Session, generation: u64, walk: Walk) -> Session {
     if generation != WALK_GEN.load(Ordering::SeqCst) {
         return Session::Hint(controller);
     }
-    let targets = targets_from(&walk);
-    let before = controller.labels().len();
-    if targets.len() <= before {
+    let front = walk.window_number;
+    let deeper = targets_from(&walk);
+    let before = controller
+        .targets()
+        .iter()
+        .filter(|t| t.window == front)
+        .count();
+    if deeper.len() <= before {
         // Phase 2 read the whole tree and found no more than phase 1 did. For a
         // browser that means the content tree genuinely is not there — not that
         // the fast pass was too fast. Silence here read as "deepening never
@@ -577,6 +658,16 @@ fn on_deepened(session: Session, generation: u64, walk: Walk) -> Session {
         reprint_prompt(&controller);
         return Session::Hint(controller);
     }
+    // Phase 2 only re-read the focused window. Keep every other window's
+    // targets, after the focused window's, as phase 1 ordered them.
+    let mut targets = deeper;
+    targets.extend(
+        controller
+            .targets()
+            .iter()
+            .filter(|t| t.window != front)
+            .cloned(),
+    );
     if !controller.retarget(targets) {
         return Session::Hint(controller);
     }
@@ -600,19 +691,25 @@ fn reprint_prompt(controller: &Controller) {
     }
 }
 
-fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -> Session {
+fn on_walked(session: Session, result: Result<ScreenWalk, String>, tx: &Sender<Msg>) -> Session {
     // A cancel or panic-suspend may have overtaken the walk.
     let Session::Arming { pending } = session else {
         return session;
     };
 
-    let walk = match result {
+    let screen = match result {
         Ok(w) => w,
         Err(e) => return leave_hints(&format!("\nkestrel: could not read the screen: {e}")),
     };
+    let walk = &screen.front;
 
-    let total = walk.elements.len();
-    let targets = targets_from(&walk);
+    let total = walk.elements.len()
+        + screen
+            .others
+            .iter()
+            .map(|w| w.elements.len())
+            .sum::<usize>();
+    let targets = screen_targets(&screen);
 
     if targets.is_empty() {
         CAPTURE.store(CAP_AMBIENT, Ordering::Relaxed);
@@ -621,15 +718,30 @@ fn on_walked(session: Session, result: Result<Walk, String>, tx: &Sender<Msg>) -
         return Session::Ambient;
     }
 
-    let app = walk.app_name.clone().unwrap_or_else(|| format!("pid {}", walk.pid));
+    let app = walk
+        .app_name
+        .clone()
+        .unwrap_or_else(|| format!("pid {}", walk.pid));
     let mut controller = Controller::enter(targets);
     let generation = WALK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    start_deepening(&walk, generation, tx);
+    start_deepening(walk, generation, tx);
 
+    let mut apps: Vec<&str> = Vec::new();
+    for w in &screen.others {
+        let name = w.app_name.as_deref().unwrap_or("?");
+        if !apps.contains(&name) {
+            apps.push(name);
+        }
+    }
+    let also = if screen.others.is_empty() {
+        String::new()
+    } else {
+        format!(" + {} windows ({})", screen.others.len(), apps.join(", "))
+    };
     println!(
-        "\n── HINT: {app} ── {} targets ({total} elements, {} ms) ──",
+        "\n── HINT: {app}{also} ── {} targets ({total} elements, {} ms) ──",
         controller.labels().len(),
-        walk.elapsed_ms
+        screen.elapsed_ms
     );
     // A browser whose content tree never materialised still reports a healthy
     // total, because the menu bar alone is a couple of hundred items. Say what
@@ -685,6 +797,7 @@ fn is_hintable(role: &str) -> bool {
             | "AXSlider"
             | "AXIncrementor"
             | "AXStepper"
+            | "AXScrollBar"
             | "AXMenuBarItem"
             | "AXMenuItem"
             | "AXRow"
@@ -748,6 +861,25 @@ fn clean_label(raw: &str) -> Option<String> {
     Some(head.to_string())
 }
 
+/// The searchable label for an element, given whether its name is printed on
+/// screen.
+///
+/// [`clean_label`]'s word cap and separator cut are aimed at *hidden* names —
+/// help prose the user never sees. Applied to text the user is reading, they
+/// discard the very words being searched for: a browser tab titled "The Netflix
+/// Simian Army. Keeping our cloud safe, secure…" was cut to eight words and
+/// rejected, and "Distributed Systems 6.1: Consensus" lost "Consensus" at the
+/// colon. Worse, the element still counted as self-labelling, so it drew no
+/// badge either — no way to reach it at all. Visible text is a name by
+/// definition, so it is kept whole.
+fn label_for(raw: &str, on_screen: bool) -> Option<String> {
+    if !on_screen {
+        return clean_label(raw);
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
 // --- setup -----------------------------------------------------------------
 
 /// Re-arm the tap if the OS switches it off without telling us. Cheap, and the
@@ -778,7 +910,8 @@ pub fn run() -> Result<(), String> {
     }
 
     let (tx, rx) = channel();
-    TX.set(tx.clone()).map_err(|_| "input channel already initialised")?;
+    TX.set(tx.clone())
+        .map_err(|_| "input channel already initialised")?;
     spawn_owner(rx, tx);
 
     let mask: u64 = 1 << K_CG_EVENT_KEY_DOWN;
@@ -844,7 +977,10 @@ mod tests {
     #[test]
     fn ordinary_names_survive() {
         assert_eq!(clean_label("Send").as_deref(), Some("Send"));
-        assert_eq!(clean_label("  Toggle   Panel  ").as_deref(), Some("Toggle Panel"));
+        assert_eq!(
+            clean_label("  Toggle   Panel  ").as_deref(),
+            Some("Toggle Panel")
+        );
         assert_eq!(clean_label("Window").as_deref(), Some("Window"));
     }
 
@@ -853,6 +989,89 @@ mod tests {
         assert_eq!(
             clean_label("Extensions (⇧⌘X) - 3 available, update them").as_deref(),
             Some("Extensions (⇧⌘X) - 3 available")
+        );
+    }
+
+    #[test]
+    fn on_screen_text_is_kept_whole() {
+        assert_eq!(
+            label_for(
+                "The Netflix Simian Army. Keeping our cloud safe, secure, and highly available",
+                true
+            )
+            .as_deref(),
+            Some("The Netflix Simian Army. Keeping our cloud safe, secure, and highly available")
+        );
+        assert_eq!(
+            label_for("Distributed Systems 6.1:  Consensus - YouTube", true).as_deref(),
+            Some("Distributed Systems 6.1: Consensus - YouTube")
+        );
+        assert_eq!(label_for("   ", true), None);
+    }
+
+    #[test]
+    fn hidden_names_are_still_filtered() {
+        assert_eq!(
+            label_for("this button also has an action to zoom the window", false),
+            None
+        );
+        assert_eq!(
+            label_for("Extensions (⇧⌘X) - 3 available, update them", false).as_deref(),
+            Some("Extensions (⇧⌘X) - 3 available")
+        );
+    }
+
+    fn walk_of(elements: Vec<ax::AxElement>) -> Walk {
+        Walk {
+            pid: 0,
+            app_name: None,
+            elements,
+            max_depth: 0,
+            elapsed_ms: 0,
+            truncated: false,
+            deferred: 0,
+            window_elements: 0,
+            manual_ax_result: 0,
+            enhanced_ax_result: 0,
+            window_number: 0,
+            window_frame: None,
+            occluders: Vec::new(),
+        }
+    }
+
+    fn element(role: &str, name: &str, visible: bool) -> ax::AxElement {
+        ax::AxElement {
+            role: role.into(),
+            name: Some(name.into()),
+            name_source: None,
+            name_is_visible: visible,
+            frame: Some((0.0, 0.0, 200.0, 24.0)),
+            depth: 1,
+            parent: None,
+            in_set: false,
+            focusable: false,
+        }
+    }
+
+    #[test]
+    fn a_long_visible_tab_title_is_searchable() {
+        let title = "The Netflix Simian Army. Keeping our cloud safe, secure, and highly available";
+        let targets = targets_from(&walk_of(vec![element("AXRadioButton", title, true)]));
+        assert_eq!(targets[0].name.as_deref(), Some(title));
+        assert!(targets[0].name_is_visible);
+    }
+
+    #[test]
+    fn a_rejected_name_gets_a_badge_rather_than_vanishing() {
+        let targets = targets_from(&walk_of(vec![element(
+            "AXButton",
+            "this button also has an action to zoom the window",
+            false,
+        )]));
+        assert_eq!(targets[0].name, None);
+        assert!(
+            !targets[0].name_is_visible,
+            "a synthetic code must be drawn"
         );
     }
 
@@ -869,7 +1088,14 @@ mod tests {
     }
 
     fn key(keycode: i64, ch: Option<char>, alt: bool) -> Key {
-        Key { keycode, ch, alt, cmd: false, ctrl: false, shift: false }
+        Key {
+            keycode,
+            ch,
+            alt,
+            cmd: false,
+            ctrl: false,
+            shift: false,
+        }
     }
 
     #[test]
@@ -877,8 +1103,14 @@ mod tests {
         assert!(key(VK_SPACE, Some(' '), true).is_activation());
         assert!(!key(VK_SPACE, Some(' '), false).is_activation());
         assert!(!key(VK_ESCAPE, None, true).is_activation());
-        let cmd_space =
-            Key { keycode: VK_SPACE, ch: None, alt: true, cmd: true, ctrl: false, shift: false };
+        let cmd_space = Key {
+            keycode: VK_SPACE,
+            ch: None,
+            alt: true,
+            cmd: true,
+            ctrl: false,
+            shift: false,
+        };
         assert!(!cmd_space.is_activation(), "⌘⌥Space belongs to the app");
     }
 

@@ -25,6 +25,9 @@ pub struct Target {
     /// only in the accessibility tree. Drives whether the overlay needs to
     /// draw a badge at all (PRD §6.4: the visible label *is* the label).
     pub name_is_visible: bool,
+    /// Window-server number of the window this target sits in (0 if unknown).
+    /// Lets the background pass replace one window's targets and keep the rest.
+    pub window: u32,
 }
 
 /// What the user has typed and what it currently points at.
@@ -32,6 +35,8 @@ pub struct Target {
 pub struct Status<'a> {
     /// True after `/`: the query is a substring search rather than a label.
     pub searching: bool,
+    /// True after `;`: a search whose commit moves the pointer, no click.
+    pub pointing: bool,
     pub query: &'a str,
     /// 1-based position among the matches, or 0 when there are none.
     pub position: usize,
@@ -68,6 +73,12 @@ pub enum Action {
         label: String,
         frame: Option<(f64, f64, f64, f64)>,
     },
+    /// Commit to a target without clicking: move the pointer to its centre
+    /// and leave HINT mode, so the user can hover, scroll or click themselves.
+    PointAt {
+        label: String,
+        frame: Option<(f64, f64, f64, f64)>,
+    },
     /// Leave HINT mode with no action (Esc on an empty buffer, or timeout).
     Dismiss,
 }
@@ -88,7 +99,12 @@ pub struct Controller {
     input_mode: InputMode,
     buffer: String,
     search: Option<SearchState>,
+    /// Set by `;`: this search commits by moving the pointer, not clicking.
+    pointing: bool,
 }
+
+/// Like `/`, but `⏎` moves the pointer to the match instead of clicking.
+pub const POINT_PREFIX: char = ';';
 
 impl Controller {
     /// Build a controller for the given targets and immediately enter HINT mode.
@@ -115,6 +131,7 @@ impl Controller {
             input_mode: InputMode::Label,
             buffer: String::new(),
             search: None,
+            pointing: false,
         }
     }
 
@@ -154,13 +171,20 @@ impl Controller {
         self.fsm.current()
     }
 
+    pub fn targets(&self) -> &[Target] {
+        &self.targets
+    }
+
     pub fn labels(&self) -> &[String] {
         &self.labels
     }
 
     /// Current search matches as indices into `targets`, for overlay highlighting.
     pub fn search_matches(&self) -> &[usize] {
-        self.search.as_ref().map(|s| s.matches.as_slice()).unwrap_or(&[])
+        self.search
+            .as_ref()
+            .map(|s| s.matches.as_slice())
+            .unwrap_or(&[])
     }
 
     /// What the overlay should paint: every target's label, where it sits, and
@@ -244,7 +268,14 @@ impl Controller {
                 )
             }
         };
-        Some(Status { searching, query: &self.buffer, position, total, target })
+        Some(Status {
+            searching,
+            pointing: self.pointing,
+            query: &self.buffer,
+            position,
+            total,
+            target,
+        })
     }
 
     /// One-line view of what the user has typed and where it points — the
@@ -261,9 +292,9 @@ impl Controller {
                     .and_then(|&i| self.labels.get(i))
                     .map(String::as_str)
                     .unwrap_or("—");
-                format!("/{}  {pos}/{total}  {target}", self.buffer)
+                format!("{}{}  {pos}/{total}  {target}", self.sigil(), self.buffer)
             }
-            (InputMode::Search, None) => format!("/{}", self.buffer),
+            (InputMode::Search, None) => format!("{}{}", self.sigil(), self.buffer),
             (InputMode::Label, _) if self.buffer.is_empty() => String::new(),
             (InputMode::Label, _) => {
                 let hits: Vec<&str> = self
@@ -278,7 +309,20 @@ impl Controller {
         }
     }
 
+    fn sigil(&self) -> char {
+        if self.pointing {
+            POINT_PREFIX
+        } else {
+            '/'
+        }
+    }
+
     fn activate(&mut self, idx: usize) -> Action {
+        self.commit(idx, false)
+    }
+
+    fn commit(&mut self, idx: usize, point_only: bool) -> Action {
+        self.pointing = false;
         let _ = self.fsm.dispatch(ModeEvent::TargetActedOn);
         // Clear the query as the action commits. The caller normally replaces
         // this controller with a freshly enumerated one, but if that walk is
@@ -287,9 +331,12 @@ impl Controller {
         self.buffer.clear();
         self.search = None;
         self.input_mode = InputMode::Label;
-        Action::Activate {
-            label: self.labels.get(idx).cloned().unwrap_or_default(),
-            frame: self.targets.get(idx).and_then(|t| t.frame),
+        let label = self.labels.get(idx).cloned().unwrap_or_default();
+        let frame = self.targets.get(idx).and_then(|t| t.frame);
+        if point_only {
+            Action::PointAt { label, frame }
+        } else {
+            Action::Activate { label, frame }
         }
     }
 
@@ -304,6 +351,21 @@ impl Controller {
         match self.input_mode {
             InputMode::Label if key == '/' => {
                 self.input_mode = InputMode::Search;
+                self.pointing = false;
+                self.buffer.clear();
+                self.search = Some(self.session.search_ranked(""));
+                Action::Redraw
+            }
+            // `;`: a search, like `/`, that points rather than clicks. Names
+            // are matched case-insensitively here, so `;terminal` finds
+            // "Terminal" — label entry would need the exact casing.
+            InputMode::Label
+                if key == POINT_PREFIX
+                    && self.buffer.is_empty()
+                    && !self.labels.iter().any(|l| l.starts_with(POINT_PREFIX)) =>
+            {
+                self.input_mode = InputMode::Search;
+                self.pointing = true;
                 self.buffer.clear();
                 self.search = Some(self.session.search_ranked(""));
                 Action::Redraw
@@ -315,10 +377,7 @@ impl Controller {
                     return self.activate(idx);
                 }
                 // Dead end — no label has this as a prefix. Drop the char.
-                let still_possible = self
-                    .labels
-                    .iter()
-                    .any(|l| l.starts_with(&self.buffer));
+                let still_possible = self.labels.iter().any(|l| l.starts_with(&self.buffer));
                 if !still_possible {
                     self.buffer.pop();
                     return Action::Nothing;
@@ -363,21 +422,22 @@ impl Controller {
             // Backspacing out of an empty query returns to label entry.
             self.input_mode = InputMode::Label;
             self.search = None;
+            self.pointing = false;
             return Action::Redraw;
         }
         if self.input_mode == InputMode::Search {
-            self.search =
-                Some(self.session.search_ranked(&self.buffer));
+            self.search = Some(self.session.search_ranked(&self.buffer));
         }
         Action::Redraw
     }
 
     /// Return / Enter — commit the current search match, if any.
-    pub fn on_enter(&mut self) -> Action {
+    /// `point_only` (⇧⏎) moves the pointer there instead of clicking.
+    pub fn on_enter(&mut self, point_only: bool) -> Action {
         if let Some(state) = &self.search {
             if let Some(pos) = state.current {
                 if let Some(&idx) = state.matches.get(pos) {
-                    return self.activate(idx);
+                    return self.commit(idx, point_only || self.pointing);
                 }
             }
         }
@@ -394,6 +454,7 @@ impl Controller {
         if self.input_mode == InputMode::Search {
             self.input_mode = InputMode::Label;
             self.search = None;
+            self.pointing = false;
             return Action::Redraw;
         }
         if !self.buffer.is_empty() {
@@ -418,11 +479,36 @@ mod tests {
         vec![
             // "Send" reads its own name on screen; "Archive" is icon-only, so
             // its name lives only in the AX tree and the overlay must draw it.
-            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true },
-            Target { name: Some("Archive".into()), frame: Some((20.0, 0.0, 10.0, 10.0)), name_is_visible: false },
-            Target { name: Some("Edit".into()), frame: Some((40.0, 0.0, 10.0, 10.0)), name_is_visible: true },
-            Target { name: Some("Edit".into()), frame: Some((60.0, 0.0, 10.0, 10.0)), name_is_visible: true },
-            Target { name: None, frame: Some((80.0, 0.0, 10.0, 10.0)), name_is_visible: false }, // synthetic code
+            Target {
+                name: Some("Send".into()),
+                frame: Some((0.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("Archive".into()),
+                frame: Some((20.0, 0.0, 10.0, 10.0)),
+                name_is_visible: false,
+                window: 0,
+            },
+            Target {
+                name: Some("Edit".into()),
+                frame: Some((40.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("Edit".into()),
+                frame: Some((60.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: None,
+                frame: Some((80.0, 0.0, 10.0, 10.0)),
+                name_is_visible: false,
+                window: 0,
+            }, // synthetic code
         ]
     }
 
@@ -441,9 +527,59 @@ mod tests {
         let action = c.on_char('d');
         assert_eq!(
             action,
-            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: "Send".into(),
+                frame: Some((0.0, 0.0, 10.0, 10.0))
+            }
         );
         assert_eq!(c.mode(), Mode::Ambient);
+    }
+
+    #[test]
+    fn semicolon_searches_by_name_and_enter_points_instead_of_clicking() {
+        let mut c = Controller::enter(targets());
+        assert_eq!(c.on_char(';'), Action::Redraw);
+        assert!(c.status().is_some_and(|s| s.pointing && s.searching));
+        // Lowercase: a search, not exact-case label entry.
+        for ch in "send".chars() {
+            assert_eq!(c.on_char(ch), Action::Redraw);
+        }
+        assert!(c.status_line().starts_with(";send"));
+        assert_eq!(
+            c.on_enter(false),
+            Action::PointAt {
+                label: "Send".into(),
+                frame: Some((0.0, 0.0, 10.0, 10.0))
+            }
+        );
+        assert_eq!(c.mode(), Mode::Ambient);
+    }
+
+    #[test]
+    fn leaving_a_point_search_forgets_it() {
+        let mut c = Controller::enter(targets());
+        c.on_char(';');
+        assert_eq!(c.on_backspace(), Action::Redraw);
+        assert!(c.status().is_none());
+        c.on_char(';');
+        assert_eq!(c.on_escape(), Action::Redraw);
+        assert!(c.status().is_none());
+        // A plain `/` search afterwards clicks as usual.
+        c.on_char('/');
+        for ch in "send".chars() {
+            c.on_char(ch);
+        }
+        assert!(matches!(c.on_enter(false), Action::Activate { .. }));
+    }
+
+    #[test]
+    fn shift_enter_points_at_the_search_match() {
+        let mut c = Controller::enter(targets());
+        c.on_char('/');
+        for ch in "send".chars() {
+            c.on_char(ch);
+        }
+        assert!(matches!(c.on_enter(true), Action::PointAt { .. }));
     }
 
     #[test]
@@ -451,7 +587,7 @@ mod tests {
         let mut c = Controller::enter(targets());
         assert_eq!(c.on_char('S'), Action::Redraw);
         assert_eq!(c.on_char('z'), Action::Nothing); // no label "Sz..."
-        // buffer is back to "S", so finishing "Send" still works
+                                                     // buffer is back to "S", so finishing "Send" still works
         c.on_char('e');
         c.on_char('n');
         assert!(matches!(c.on_char('d'), Action::Activate { .. }));
@@ -466,10 +602,13 @@ mod tests {
         }
         // matches = targets 2 and 3; current = first = idx 2
         assert_eq!(c.search_matches(), &[2, 3]);
-        let action = c.on_enter();
+        let action = c.on_enter(false);
         assert_eq!(
             action,
-            Action::Activate { label: "Edit".into(), frame: Some((40.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: "Edit".into(),
+                frame: Some((40.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 
@@ -481,10 +620,13 @@ mod tests {
             c.on_char(ch);
         }
         assert_eq!(c.on_tab(false), Action::Redraw); // advance to second match
-        let action = c.on_enter();
+        let action = c.on_enter(false);
         assert_eq!(
             action,
-            Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: "Edit".into(),
+                frame: Some((60.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 
@@ -497,10 +639,13 @@ mod tests {
         }
         // Two matches; stepping back from the first wraps to the last.
         assert_eq!(c.on_tab(true), Action::Redraw);
-        let action = c.on_enter();
+        let action = c.on_enter(false);
         assert_eq!(
             action,
-            Action::Activate { label: "Edit".into(), frame: Some((60.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: "Edit".into(),
+                frame: Some((60.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 
@@ -509,8 +654,18 @@ mod tests {
         // The bug this replaced: `n` was intercepted for navigation, so no
         // query containing it could ever be typed.
         let mut c = Controller::enter(vec![
-            Target { name: Some("Send".into()), frame: Some((0.0, 0.0, 8.0, 8.0)), name_is_visible: true },
-            Target { name: Some("New Chat".into()), frame: Some((9.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+            Target {
+                name: Some("Send".into()),
+                frame: Some((0.0, 0.0, 8.0, 8.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("New Chat".into()),
+                frame: Some((9.0, 0.0, 8.0, 8.0)),
+                name_is_visible: true,
+                window: 0,
+            },
         ]);
         c.on_char('/');
         for ch in "new".chars() {
@@ -522,8 +677,18 @@ mod tests {
     #[test]
     fn digits_are_query_text_not_a_count_prefix() {
         let mut c = Controller::enter(vec![
-            Target { name: Some("Tab 2".into()), frame: Some((0.0, 0.0, 8.0, 8.0)), name_is_visible: true },
-            Target { name: Some("Other".into()), frame: Some((9.0, 0.0, 8.0, 8.0)), name_is_visible: true },
+            Target {
+                name: Some("Tab 2".into()),
+                frame: Some((0.0, 0.0, 8.0, 8.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("Other".into()),
+                frame: Some((9.0, 0.0, 8.0, 8.0)),
+                name_is_visible: true,
+                window: 0,
+            },
         ]);
         c.on_char('/');
         c.on_char('2');
@@ -533,7 +698,11 @@ mod tests {
     #[test]
     fn the_panel_stays_hidden_until_something_is_typed() {
         let c = Controller::enter(targets());
-        assert_eq!(c.status(), None, "label entry with nothing typed says nothing");
+        assert_eq!(
+            c.status(),
+            None,
+            "label entry with nothing typed says nothing"
+        );
     }
 
     #[test]
@@ -543,7 +712,10 @@ mod tests {
         // both showed nothing, so neither keystroke looked like it worked.
         let mut c = Controller::enter(targets());
         c.on_char('/');
-        assert!(c.status().is_some_and(|s| s.searching), "the / prompt shows");
+        assert!(
+            c.status().is_some_and(|s| s.searching),
+            "the / prompt shows"
+        );
         c.on_backspace();
         assert_eq!(c.status(), None, "backspace out of search is visible too");
         // And label entry works again straight away.
@@ -576,7 +748,7 @@ mod tests {
             c.on_char(ch);
         }
         assert!(c.status().is_some());
-        assert!(matches!(c.on_enter(), Action::Activate { .. }));
+        assert!(matches!(c.on_enter(false), Action::Activate { .. }));
         // The session resets on commit, so the panel has nothing to show.
         assert_eq!(c.status(), None);
     }
@@ -613,8 +785,11 @@ mod tests {
         assert!(hint.is_current, "and is still drawn as the committed match");
 
         assert_eq!(
-            c.on_enter(),
-            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
+            c.on_enter(false),
+            Action::Activate {
+                label: "Send".into(),
+                frame: Some((0.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 
@@ -628,7 +803,10 @@ mod tests {
         assert!(hints[1].needs_badge, "Archive is icon-only");
         assert!(!hints[2].needs_badge);
         assert!(!hints[3].needs_badge);
-        assert!(hints[4].needs_badge, "unnamed element gets a synthetic code");
+        assert!(
+            hints[4].needs_badge,
+            "unnamed element gets a synthetic code"
+        );
     }
 
     #[test]
@@ -639,7 +817,10 @@ mod tests {
             c.on_char(ch);
         }
         let hints = c.hints();
-        assert!(hints[1].is_current, "Archive is the match Enter would commit");
+        assert!(
+            hints[1].is_current,
+            "Archive is the match Enter would commit"
+        );
         assert_eq!(hints.iter().filter(|h| h.is_current).count(), 1);
     }
 
@@ -669,10 +850,13 @@ mod tests {
         assert_eq!(c.search_matches(), &[2, 3, 0, 1]);
         c.on_tab(false);
         c.on_tab(false); // matches[0] -> matches[2], i.e. target 0
-        let action = c.on_enter();
+        let action = c.on_enter(false);
         assert_eq!(
             action,
-            Action::Activate { label: "Send".into(), frame: Some((0.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: "Send".into(),
+                frame: Some((0.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 
@@ -705,7 +889,10 @@ mod tests {
         }
         assert_eq!(
             action,
-            Action::Activate { label: code, frame: Some((80.0, 0.0, 10.0, 10.0)) }
+            Action::Activate {
+                label: code,
+                frame: Some((80.0, 0.0, 10.0, 10.0))
+            }
         );
     }
 }
@@ -715,16 +902,36 @@ mod retarget_tests {
     use super::*;
 
     fn shallow() -> Vec<Target> {
-        vec![Target { name: Some("Compose".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true }]
+        vec![Target {
+            name: Some("Compose".into()),
+            frame: Some((0.0, 0.0, 10.0, 10.0)),
+            name_is_visible: true,
+            window: 0,
+        }]
     }
 
     /// What phase 2 finds once it gets past the phase-1 budget: the same
     /// elements plus everything the fast pass never reached.
     fn deep() -> Vec<Target> {
         vec![
-            Target { name: Some("Compose".into()), frame: Some((0.0, 0.0, 10.0, 10.0)), name_is_visible: true },
-            Target { name: Some("Primary".into()), frame: Some((20.0, 0.0, 10.0, 10.0)), name_is_visible: true },
-            Target { name: Some("Promotions".into()), frame: Some((40.0, 0.0, 10.0, 10.0)), name_is_visible: true },
+            Target {
+                name: Some("Compose".into()),
+                frame: Some((0.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("Primary".into()),
+                frame: Some((20.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
+            Target {
+                name: Some("Promotions".into()),
+                frame: Some((40.0, 0.0, 10.0, 10.0)),
+                name_is_visible: true,
+                window: 0,
+            },
         ]
     }
 

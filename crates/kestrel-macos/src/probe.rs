@@ -52,6 +52,7 @@ const ACTIONABLE_ROLES: &[&str] = &[
     "AXSlider",
     "AXIncrementor",
     "AXStepper",
+    "AXScrollBar",
     "AXSegmentedControl",
     "AXToolbarButton",
 ];
@@ -91,40 +92,102 @@ fn print_hist(title: &str, rows: &[(String, usize)], limit: usize) {
     }
     if rows.len() > limit {
         let rest: usize = rows.iter().skip(limit).map(|(_, c)| c).sum();
-        println!("  {:<26} {:>5}", format!("… {} more roles", rows.len() - limit), rest);
+        println!(
+            "  {:<26} {:>5}",
+            format!("… {} more roles", rows.len() - limit),
+            rest
+        );
     }
 }
 
 /// `probe dump` — one line per on-screen hintable element: what it is, what we
 /// think its name is, where that name came from, and whether it would get a
 /// badge. Guessing from screenshots does not scale; this is the ground truth.
-pub fn dump(delay_secs: u64) {
+///
+/// With `deep`, print the phase-2 tree instead — what hints end up with once
+/// deepening lands, which is the one to read when a target exists but phase 1
+/// never reached it. `pid` reads that app's focused window rather than the
+/// frontmost one, so the terminal running this need not give up focus.
+pub fn dump(delay_secs: u64, deep: bool, pid: Option<i32>) {
     if !permissions::require_accessibility() {
         std::process::exit(1);
     }
-    focus_countdown(delay_secs);
-
-    let walk = match ax::walk_visible() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("could not read the screen: {e}");
-            std::process::exit(1);
+    let mut walk = match pid {
+        Some(pid) => None.ok_or(pid),
+        None => {
+            focus_countdown(delay_secs);
+            match ax::walk_visible() {
+                Ok(w) => Ok(w),
+                Err(e) => {
+                    eprintln!("could not read the screen: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
     };
+    if deep || pid.is_some() {
+        let target = match &walk {
+            Ok(w) => w.pid,
+            Err(pid) => *pid,
+        };
+        let rx = ax::spawn_deepen(target, false);
+        let wait = Duration::from_secs(ax::WALK_HARD_TIMEOUT_SECS + 2);
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(ax::DeepenMsg::Progress(_)) => {}
+                Ok(ax::DeepenMsg::Done(full)) => {
+                    walk = Ok(*full);
+                    break;
+                }
+                Ok(ax::DeepenMsg::Cancelled) => {
+                    eprintln!("deepening cancelled; showing the visible pass");
+                    break;
+                }
+                Ok(ax::DeepenMsg::Err(e)) => {
+                    eprintln!("deepening failed ({e}); showing the visible pass");
+                    break;
+                }
+                Err(_) => {
+                    eprintln!("deepening timed out; showing the visible pass");
+                    break;
+                }
+            }
+        }
+    }
+    let Ok(walk) = walk else {
+        eprintln!(
+            "nothing to show: pid {target} could not be walked",
+            target = pid.unwrap_or(0)
+        );
+        std::process::exit(1);
+    };
 
-    println!("{:<4} {:<22} {:<8} {:<26} {:<9} SOURCE", "DEP", "ROLE", "BADGE?", "NAME", "FRAME");
-    for e in walk.elements.iter() {
+    println!(
+        "{:<4} {:<22} {:<8} {:<26} {:<9} SOURCE",
+        "DEP", "ROLE", "BADGE?", "NAME", "FRAME"
+    );
+    for (i, e) in walk.elements.iter().enumerate() {
         let on_screen = matches!(e.frame, Some((_, _, w, h)) if w >= 1.0 && h >= 1.0);
         if !on_screen {
             continue;
         }
         let (x, y, _, _) = e.frame.unwrap();
+        // A group hinted as a list row is marked, since its role alone says
+        // it would not be.
+        let role = if ax::is_interactive_list_row(&walk.elements, i) {
+            format!("{} (row)", e.role)
+        } else {
+            e.role.clone()
+        };
         println!(
             "{:<4} {:<22} {:<8} {:<26} {:<9} {}",
             e.depth,
-            e.role,
+            role,
             if e.name_is_visible { "-" } else { "BADGE" },
-            e.name.as_deref().map(|n| truncate_dbg(n, 24)).unwrap_or_else(|| "<none>".into()),
+            e.name
+                .as_deref()
+                .map(|n| truncate_dbg(n, 24))
+                .unwrap_or_else(|| "<none>".into()),
             format!("{},{}", x as i64, y as i64),
             e.name_source.unwrap_or("<none>")
         );
@@ -157,9 +220,7 @@ pub fn run(delay_secs: u64) {
     let pid = visible.pid;
     let deferred = visible.deferred;
     report(&visible, "PHASE 1 — visible pass (interact now)", false);
-    println!(
-        "\n  {deferred} subtree(s) deferred to the background deepening pass.\n"
-    );
+    println!("\n  {deferred} subtree(s) deferred to the background deepening pass.\n");
 
     if deferred == 0 && !visible.truncated {
         println!("(nothing left to deepen — the visible pass covered the whole tree)");
@@ -234,7 +295,10 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
         "AXEnhancedUserInterface: {}",
         ax::ax_error_str(walk.enhanced_ax_result)
     );
-    println!("window elements: {} (rest is menu bar)", walk.window_elements);
+    println!(
+        "window elements: {} (rest is menu bar)",
+        walk.window_elements
+    );
 
     let named_all = all.iter().filter(|e| e.name.is_some()).count();
 
@@ -273,8 +337,10 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
     // the app uses tables/outlines whose labels live on child text elements —
     // a task-2 enhancement (compose name from descendant AXStaticText), not an
     // R12 failure.
-    let containers: Vec<&AxElement> =
-        all.iter().filter(|e| CONTAINER_ROLES.contains(&e.role.as_str())).collect();
+    let containers: Vec<&AxElement> = all
+        .iter()
+        .filter(|e| CONTAINER_ROLES.contains(&e.role.as_str()))
+        .collect();
     if !containers.is_empty() {
         let named_containers = containers.iter().filter(|e| e.name.is_some()).count();
         println!(
@@ -314,7 +380,11 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
     );
     print_hist(
         "top unnamed roles (all elements):",
-        &histogram(all.iter().filter(|e| e.name.is_none()).map(|e| e.role.as_str())),
+        &histogram(
+            all.iter()
+                .filter(|e| e.name.is_none())
+                .map(|e| e.role.as_str()),
+        ),
         12,
     );
 
@@ -339,7 +409,12 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
     // failure for Electron apps, which looks like a "pass" on raw element count.
     let menu_roles = all
         .iter()
-        .filter(|e| matches!(e.role.as_str(), "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar"))
+        .filter(|e| {
+            matches!(
+                e.role.as_str(),
+                "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar"
+            )
+        })
         .count();
     let menu_fraction = pct(menu_roles, all.len());
     let menu_dominated = menu_fraction >= 70.0 || walk.max_depth < 5;
@@ -347,7 +422,10 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
     // Gate on the on-screen population; fall back to all-actionable if nothing
     // had a frame (some apps don't report geometry).
     let (coverage, coverage_basis) = if visible.is_empty() {
-        (pct(named_actionable, actionable.len()), "all actionable, no geometry reported")
+        (
+            pct(named_actionable, actionable.len()),
+            "all actionable, no geometry reported",
+        )
     } else {
         (pct(named_visible, visible.len()), "on-screen actionable")
     };
@@ -377,16 +455,31 @@ fn report(walk: &ax::Walk, phase: &str, _is_final: bool) {
             );
         }
     } else {
-        println!("R1 verdict: PASS — AX bridge returned a {}-element content tree.", all.len());
+        println!(
+            "R1 verdict: PASS — AX bridge returned a {}-element content tree.",
+            all.len()
+        );
     }
     let small_sample = !visible.is_empty() && visible.len() < 40;
     println!(
         "R12 verdict: {} — name coverage {:.1}% over {} ({} elem{}, PRD gate: >= 85%){}.",
-        if coverage >= 85.0 { "PASS" } else { "BELOW GATE" },
+        if coverage >= 85.0 {
+            "PASS"
+        } else {
+            "BELOW GATE"
+        },
         coverage,
         coverage_basis,
-        if visible.is_empty() { actionable.len() } else { visible.len() },
-        if small_sample { ", small — noisy" } else { "" },
+        if visible.is_empty() {
+            actionable.len()
+        } else {
+            visible.len()
+        },
+        if small_sample {
+            ", small — noisy"
+        } else {
+            ""
+        },
         if menu_dominated {
             " [not meaningful until R1 passes]"
         } else if small_sample {

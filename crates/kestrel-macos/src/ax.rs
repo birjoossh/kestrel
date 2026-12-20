@@ -12,19 +12,23 @@ use std::time::Instant;
 use accessibility_sys::{
     kAXChildrenAttribute, kAXDescriptionAttribute, kAXErrorSuccess, kAXFocusedApplicationAttribute,
     kAXHelpAttribute, kAXPositionAttribute, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
-    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXError, AXUIElementCopyAttributeValue,
-    AXUIElementCopyMultipleAttributeValues, AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID, AXValueGetValue,
-    AXValueRef,
+    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXError,
+    AXUIElementCopyAttributeValue, AXUIElementCopyMultipleAttributeValues,
+    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
+    AXUIElementIsAttributeSettable, AXUIElementRef, AXUIElementSetAttributeValue,
+    AXUIElementSetMessagingTimeout, AXValueGetTypeID, AXValueGetValue, AXValueRef,
 };
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::CFArrayRef;
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef};
 use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
-use core_foundation_sys::number::{kCFNumberSInt32Type, CFNumberGetValue, CFNumberRef};
+use core_foundation_sys::number::{
+    kCFNumberFloat64Type, kCFNumberSInt32Type, CFNumberGetValue, CFNumberRef,
+};
 
 use kestrel_core::label::ElementSources;
 
@@ -36,7 +40,19 @@ const K_CG_NULL_WINDOW_ID: u32 = 0;
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CgRect;
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgRect {
+    origin: CgPoint,
+    size: CgSize,
+}
+
+/// `(x, y, w, h)`, global display coordinates, top-left origin.
+pub type Rect = (f64, f64, f64, f64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -73,6 +89,15 @@ pub struct AxElement {
     /// the list rather than sitting immediately after it. Structure therefore
     /// has to be recorded, not inferred from position.
     pub parent: Option<usize>,
+    /// Carries `AXARIAPosInSet`: one item of a list, tree or tab set. Chromium
+    /// exposes the rows of a custom list widget — VS Code's terminal tabs — as
+    /// plain `AXGroup`s, and this is the only thing that tells such a row from
+    /// the wrapper group around it.
+    pub in_set: bool,
+    /// Whether the element can take keyboard focus. Only probed on `AXList`,
+    /// where it separates an interactive list (rows driven by the keyboard and
+    /// clicked) from a plain bulleted `<ul>` on a web page; `false` elsewhere.
+    pub focusable: bool,
 }
 
 impl AxElement {
@@ -120,6 +145,30 @@ pub struct Walk {
     /// documents itself as watching. Reported separately because an app can
     /// refuse one and honour the other.
     pub enhanced_ax_result: AXError,
+    /// The window server's number for the window this walk was rooted at, or 0
+    /// if it could not be matched to one.
+    pub window_number: u32,
+    /// That window's rectangle, as AX reports it.
+    pub window_frame: Option<Rect>,
+    /// Rectangles of windows stacked in front of this one. A window-rooted
+    /// element whose click point falls inside any of them is covered: the user
+    /// cannot see it, and a click there would land on the window in front.
+    /// Applies only to the first `window_elements` elements — the menu bar
+    /// sits above every window.
+    pub occluders: Vec<Rect>,
+}
+
+impl Walk {
+    /// Is element `idx` hidden behind another window?
+    pub fn is_occluded(&self, idx: usize) -> bool {
+        if idx >= self.window_elements {
+            return false;
+        }
+        match self.elements[idx].frame {
+            Some(f) => point_covered(centre(f), &self.occluders),
+            None => false,
+        }
+    }
 }
 
 /// String value of the private attribute that asks a Chromium/Electron app to
@@ -146,8 +195,11 @@ pub const WALK_HARD_TIMEOUT_SECS: u64 = 20;
 /// Phase 1 (visible pass) caps — enough to hint what's on screen, fast enough
 /// that a newly-focused app is interactive almost immediately (PRD §11.7).
 /// Depth must clear Chromium/Electron content, which nests far deeper than
-/// native AppKit: Vivaldi's page controls sit well below depth 16.
-const VISIBLE_DEPTH: u32 = 32;
+/// native AppKit: Vivaldi's page controls sit well below depth 16, and the
+/// result links on a Google results page reach depth 52. The walk is
+/// level-order under a wall-clock deadline, so a generous cap costs nothing on
+/// shallow trees — the deadline, not the depth, is what bounds phase 1.
+const VISIBLE_DEPTH: u32 = MAX_DEPTH;
 const VISIBLE_MAX_ELEMENTS: usize = 2500;
 const VISIBLE_DEADLINE_MS: u64 = 1500;
 /// The menu bar is walked as a separate root, shallow: enough for the top-level
@@ -219,6 +271,21 @@ fn slot_string(v: &CFType) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Decode one already-fetched value as an integer. Anything else, including a
+/// batched read's error marker, is absent.
+fn slot_number(v: &CFType) -> Option<i64> {
+    v.downcast::<CFNumber>()?.to_i64()
+}
+
+/// Can `el` take keyboard focus? One extra round trip, so callers ask only
+/// where the answer decides something.
+unsafe fn is_focusable(el: AXUIElementRef) -> bool {
+    let attr = CFString::new("AXFocused");
+    let mut settable: u8 = 0;
+    AXUIElementIsAttributeSettable(el, attr.as_concrete_TypeRef(), &mut settable) == kAXErrorSuccess
+        && settable != 0
 }
 
 /// Copy a CGPoint/CGSize-valued attribute (wrapped in an `AXValue`).
@@ -297,7 +364,7 @@ unsafe fn visible_children(el: AXUIElementRef) -> (Vec<AxElem>, bool) {
 /// Every attribute the walk needs from an element, fetched in one round trip.
 ///
 /// Order matters: `read_attrs` decodes the reply positionally.
-const BATCH_ATTRS: [&str; 7] = [
+const BATCH_ATTRS: [&str; 8] = [
     kAXRoleAttribute,
     kAXPositionAttribute,
     kAXSizeAttribute,
@@ -305,7 +372,11 @@ const BATCH_ATTRS: [&str; 7] = [
     kAXDescriptionAttribute,
     kAXValueAttribute,
     kAXHelpAttribute,
+    AX_POS_IN_SET,
 ];
+
+/// Position within a set — present on list items, tree items and tabs.
+const AX_POS_IN_SET: &str = "AXARIAPosInSet";
 
 /// One element's attributes, already out of CoreFoundation.
 ///
@@ -323,6 +394,7 @@ pub struct RawAttrs {
     pub description: Option<String>,
     pub value: Option<String>,
     pub help: Option<String>,
+    pub pos_in_set: Option<i64>,
 }
 
 impl RawAttrs {
@@ -382,12 +454,17 @@ unsafe fn read_attrs(el: AXUIElementRef) -> RawAttrs {
     let slot = |i: isize| values.get(i).map(|v| v.clone());
     RawAttrs {
         role: slot(0).as_ref().and_then(slot_string),
-        position: slot(1).as_ref().and_then(|v| slot_pair(v, kAXValueTypeCGPoint)),
-        size: slot(2).as_ref().and_then(|v| slot_pair(v, kAXValueTypeCGSize)),
+        position: slot(1)
+            .as_ref()
+            .and_then(|v| slot_pair(v, kAXValueTypeCGPoint)),
+        size: slot(2)
+            .as_ref()
+            .and_then(|v| slot_pair(v, kAXValueTypeCGSize)),
         title: slot(3).as_ref().and_then(slot_string),
         description: slot(4).as_ref().and_then(slot_string),
         value: slot(5).as_ref().and_then(slot_string),
         help: slot(6).as_ref().and_then(slot_string),
+        pos_in_set: slot(7).as_ref().and_then(slot_number),
     }
 }
 
@@ -401,6 +478,7 @@ unsafe fn read_attrs_individually(el: AXUIElementRef) -> RawAttrs {
         description: attr_string(el, kAXDescriptionAttribute),
         value: attr_string(el, kAXValueAttribute),
         help: attr_string(el, kAXHelpAttribute),
+        pos_in_set: copy_attr(el, AX_POS_IN_SET).as_ref().and_then(slot_number),
     }
 }
 
@@ -426,10 +504,8 @@ unsafe fn dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
 /// PID of the frontmost normal (layer 0) on-screen window's owner, skipping our
 /// own process. Needs no Screen Recording permission (PID and layer are exempt).
 unsafe fn frontmost_owner_pid() -> Option<i32> {
-    let arr_ref = CGWindowListCopyWindowInfo(
-        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
-        K_CG_NULL_WINDOW_ID,
-    );
+    let arr_ref =
+        CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, K_CG_NULL_WINDOW_ID);
     if arr_ref.is_null() {
         return None;
     }
@@ -476,10 +552,12 @@ unsafe fn frontmost_app() -> Result<AxElem, String> {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
-    Err("could not resolve a frontmost application: AXFocusedApplication is \
+    Err(
+        "could not resolve a frontmost application: AXFocusedApplication is \
          empty and the CG window list has no layer-0 window (is anything \
          actually focused?)"
-        .to_string())
+            .to_string(),
+    )
 }
 
 /// Ask a Chromium/Electron app to build its full AX tree.
@@ -501,7 +579,10 @@ unsafe fn enable_accessibility(app: AXUIElementRef) -> (AXError, AXError) {
         let attr = CFString::new(name);
         AXUIElementSetAttributeValue(app, attr.as_concrete_TypeRef(), yes.as_CFTypeRef())
     };
-    (set(AX_MANUAL_ACCESSIBILITY), set(AX_ENHANCED_USER_INTERFACE))
+    (
+        set(AX_MANUAL_ACCESSIBILITY),
+        set(AX_ENHANCED_USER_INTERFACE),
+    )
 }
 
 /// Run a walk body on a worker thread, abandoning it after `hard_timeout_secs`
@@ -636,15 +717,19 @@ unsafe fn walk_levels(
             *max_depth = depth;
         }
         let (name, name_source) = attrs.name();
+        let role = attrs.role();
+        let focusable = role == "AXList" && is_focusable(el);
         let idx = out.len();
         out.push(AxElement {
-            role: attrs.role(),
+            role,
             name,
             name_source,
             frame,
             depth,
             parent,
             name_is_visible: false,
+            in_set: attrs.pos_in_set.is_some(),
+            focusable,
         });
         Some(idx)
     }
@@ -680,7 +765,11 @@ unsafe fn walk_levels(
             } else {
                 (children(parent_el.as_ref()), false)
             };
-            let scan = if is_subset { kids.len() } else { kids.len().min(plan.child_scan_cap) };
+            let scan = if is_subset {
+                kids.len()
+            } else {
+                kids.len().min(plan.child_scan_cap)
+            };
             if kids.len() > scan {
                 *deferred += kids.len() - scan;
             }
@@ -694,9 +783,15 @@ unsafe fn walk_levels(
                     *deferred += frontier.len() + next.len() + (scan - seen);
                     return WalkStop::Truncated;
                 }
-                let Some(idx) =
-                    record(child.as_ref(), depth, Some(*parent_idx), plan, out, max_depth, deferred)
-                else {
+                let Some(idx) = record(
+                    child.as_ref(),
+                    depth,
+                    Some(*parent_idx),
+                    plan,
+                    out,
+                    max_depth,
+                    deferred,
+                ) else {
                     continue;
                 };
                 if !tick(out.len()) {
@@ -719,6 +814,34 @@ unsafe fn walk_levels(
     } else {
         WalkStop::Truncated
     }
+}
+
+/// How far above a list row its list can sit. Chromium puts one wrapper group
+/// (`monaco-list-rows`) between VS Code's list and its rows.
+const MAX_ROW_TO_LIST: usize = 3;
+
+/// Is `idx` a row of an interactive list — clickable, but exposed only as a
+/// generic group?
+///
+/// Chromium reports the rows of a custom list widget as `AXGroup`, a role that
+/// also covers every layout `<div>`, so the role alone can never make one a
+/// target. Two pieces of evidence together do: the element is an item of a
+/// set (`AXARIAPosInSet`), and the list it belongs to takes keyboard focus. A
+/// plain `<ul>` of prose bullets has items but no focus, and stays out.
+pub fn is_interactive_list_row(out: &[AxElement], idx: usize) -> bool {
+    let e = &out[idx];
+    if e.role != "AXGroup" || !e.in_set {
+        return false;
+    }
+    let mut at = e.parent;
+    for _ in 0..MAX_ROW_TO_LIST {
+        let Some(p) = at else { return false };
+        if out[p].role == "AXList" {
+            return out[p].focusable;
+        }
+        at = out[p].parent;
+    }
+    false
 }
 
 /// Name source for a label adopted from a descendant's on-screen text. Kept
@@ -877,9 +1000,7 @@ fn refers_to_same(a: &str, b: &str) -> bool {
     // Both sides counted in characters. Mixing `chars().count()` with `len()`
     // made any name carrying keybinding glyphs — three bytes each — look half
     // again as long as it reads.
-    a.contains(b)
-        && b.chars().count() >= MIN_FRAGMENT
-        && b.chars().count() * 2 >= a.chars().count()
+    a.contains(b) && b.chars().count() >= MIN_FRAGMENT && b.chars().count() * 2 >= a.chars().count()
 }
 
 /// How far below an element its own label can plausibly live. Beyond this the
@@ -1049,7 +1170,9 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
     let elapsed_ms = start.elapsed().as_millis();
 
     if elements.len() <= 1 {
-        return Err(format!("focused app (pid {pid}) returned an empty visible tree"));
+        return Err(format!(
+            "focused app (pid {pid}) returned an empty visible tree"
+        ));
     }
 
     Ok(Walk {
@@ -1063,6 +1186,9 @@ unsafe fn walk_visible_inner() -> Result<Walk, String> {
         window_elements,
         manual_ax_result,
         enhanced_ax_result,
+        window_number: 0,
+        window_frame: win,
+        occluders: Vec::new(),
     })
 }
 
@@ -1101,9 +1227,7 @@ pub fn spawn_deepen(pid: i32, cancel_on_focus_loss: bool) -> std::sync::mpsc::Re
     std::thread::spawn(move || {
         let still_focused =
             move || !cancel_on_focus_loss || unsafe { frontmost_owner_pid() == Some(pid) };
-        let result = unsafe {
-            deepen_inner(pid, &tx, &still_focused)
-        };
+        let result = unsafe { deepen_inner(pid, &tx, &still_focused) };
         let _ = match result {
             Ok(Some(walk)) => tx.send(DeepenMsg::Done(Box::new(walk))),
             Ok(None) => tx.send(DeepenMsg::Cancelled),
@@ -1212,7 +1336,395 @@ unsafe fn deepen_inner(
         window_elements,
         manual_ax_result,
         enhanced_ax_result,
+        window_number: 0,
+        window_frame: win,
+        occluders: Vec::new(),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Every visible window, not just the focused one.
+//
+// The window server knows which windows are on screen and in what stacking
+// order; the AX API knows what is inside them. Neither knows both. So: take the
+// on-screen list from CoreGraphics (front to back), match each window to the
+// owning app's `AXWindows` entry by rectangle, walk it, and drop any control
+// whose click point is covered by a window stacked in front of its own.
+// ---------------------------------------------------------------------------
+
+/// Window-server level of the menu bar. Anything at or above it — the menu
+/// bar, status items, our own overlay — is chrome, not a window the user works
+/// in, and never covers a window's content.
+const MAIN_MENU_LEVEL: i32 = 24;
+/// Smaller than this is a helper window (a 1×1 Electron host, a drag proxy),
+/// not something with controls on it.
+const MIN_WINDOW_SIDE: f64 = 40.0;
+/// Background windows walked per activation, front-most first. Each one costs
+/// a cross-process walk; past a dozen the extra windows are slivers.
+const MAX_OTHER_WINDOWS: usize = 12;
+/// AX and the window server round positions independently.
+const FRAME_MATCH_TOLERANCE: f64 = 2.0;
+/// How long background windows get, on top of the visible pass's own budget,
+/// before the activation proceeds without them.
+const OTHERS_GRACE_MS: u64 = 1500;
+
+/// A background window to walk, and the rectangles stacked in front of it.
+type Covered = (ScreenWindow, Vec<Rect>);
+
+/// One on-screen window, as the window server reports it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenWindow {
+    pub pid: i32,
+    pub number: u32,
+    pub layer: i32,
+    pub alpha: f64,
+    pub bounds: Rect,
+}
+
+impl ScreenWindow {
+    /// Does this window hide what is stacked behind it?
+    fn occludes(&self) -> bool {
+        (0..MAIN_MENU_LEVEL).contains(&self.layer) && self.alpha > 0.0
+    }
+
+    /// Is this a transparent host spread over the whole display — the Dock's
+    /// layer-20 window, a screen-dimming utility? It draws little or nothing
+    /// and passes clicks through, so it neither covers windows nor owns a point.
+    fn is_overlay_host(&self, display: Rect) -> bool {
+        self.layer > 0 && contains_rect(self.bounds, display)
+    }
+
+    /// Is this an ordinary app window worth walking?
+    fn is_workspace_window(&self) -> bool {
+        let (_, _, w, h) = self.bounds;
+        self.layer == 0 && self.alpha > 0.0 && w >= MIN_WINDOW_SIDE && h >= MIN_WINDOW_SIDE
+    }
+}
+
+fn centre((x, y, w, h): Rect) -> (f64, f64) {
+    (x + w / 2.0, y + h / 2.0)
+}
+
+fn contains_point((x, y, w, h): Rect, (px, py): (f64, f64)) -> bool {
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
+fn contains_rect(outer: Rect, (x, y, w, h): Rect) -> bool {
+    let (ox, oy, ow, oh) = outer;
+    x >= ox && y >= oy && x + w <= ox + ow && y + h <= oy + oh
+}
+
+/// Is `p` under any of `rects`?
+pub fn point_covered(p: (f64, f64), rects: &[Rect]) -> bool {
+    rects.iter().any(|r| contains_point(*r, p))
+}
+
+fn same_frame(a: Rect, b: Rect) -> bool {
+    (a.0 - b.0).abs() <= FRAME_MATCH_TOLERANCE
+        && (a.1 - b.1).abs() <= FRAME_MATCH_TOLERANCE
+        && (a.2 - b.2).abs() <= FRAME_MATCH_TOLERANCE
+        && (a.3 - b.3).abs() <= FRAME_MATCH_TOLERANCE
+}
+
+/// Rectangles of every occluding window stacked in front of `windows[i]`.
+fn occluders_of(windows: &[ScreenWindow], i: usize) -> Vec<Rect> {
+    windows[..i]
+        .iter()
+        .filter(|w| w.occludes())
+        .map(|w| w.bounds)
+        .collect()
+}
+
+/// The background windows worth walking, each with what covers it.
+///
+/// `windows` is front to back. Skips the frontmost app's topmost window — the
+/// phase-1 walk already owns it — anything off the display the overlay draws
+/// on, and any window a single window in front of it hides completely.
+fn background_windows(
+    windows: &[ScreenWindow],
+    front_pid: Option<i32>,
+    display: Rect,
+) -> Vec<Covered> {
+    let mut skipped_front = false;
+    let mut out = Vec::new();
+    for (i, w) in windows.iter().enumerate() {
+        if !w.is_workspace_window() {
+            continue;
+        }
+        if Some(w.pid) == front_pid && !skipped_front {
+            skipped_front = true;
+            continue;
+        }
+        if !rects_intersect(w.bounds, display) {
+            continue;
+        }
+        let occluders = occluders_of(windows, i);
+        if occluders.iter().any(|o| contains_rect(*o, w.bounds)) {
+            continue;
+        }
+        out.push((*w, occluders));
+        if out.len() >= MAX_OTHER_WINDOWS {
+            break;
+        }
+    }
+    out
+}
+
+/// Read an f64-valued entry from a CF dictionary.
+unsafe fn dict_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    let k = CFString::new(key);
+    let v = CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void);
+    if v.is_null() {
+        return None;
+    }
+    let mut out: f64 = 0.0;
+    CFNumberGetValue(
+        v as CFNumberRef,
+        kCFNumberFloat64Type,
+        &mut out as *mut _ as *mut c_void,
+    )
+    .then_some(out)
+}
+
+/// Every on-screen window except our own and full-display overlay hosts,
+/// front to back.
+///
+/// Owner PID, number, layer, alpha and bounds are all readable without Screen
+/// Recording permission — only window titles are withheld.
+pub fn on_screen_windows() -> Vec<ScreenWindow> {
+    unsafe {
+        let arr_ref =
+            CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, K_CG_NULL_WINDOW_ID);
+        if arr_ref.is_null() {
+            return Vec::new();
+        }
+        let arr = CFArray::<*const c_void>::wrap_under_create_rule(arr_ref);
+        let me = std::process::id() as i32;
+        let display = main_display();
+        let mut out = Vec::new();
+        for item in arr.iter() {
+            let dict = *item as CFDictionaryRef;
+            let Some(pid) = dict_i32(dict, "kCGWindowOwnerPID").filter(|&p| p > 0 && p != me)
+            else {
+                continue;
+            };
+            let k = CFString::new("kCGWindowBounds");
+            let b = CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void);
+            if b.is_null() {
+                continue;
+            }
+            let b = b as CFDictionaryRef;
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                dict_f64(b, "X"),
+                dict_f64(b, "Y"),
+                dict_f64(b, "Width"),
+                dict_f64(b, "Height"),
+            ) else {
+                continue;
+            };
+            let window = ScreenWindow {
+                pid,
+                number: dict_i32(dict, "kCGWindowNumber").unwrap_or(0) as u32,
+                layer: dict_i32(dict, "kCGWindowLayer").unwrap_or(0),
+                alpha: dict_f64(dict, "kCGWindowAlpha").unwrap_or(1.0),
+                bounds: (x, y, w, h),
+            };
+            if !window.is_overlay_host(display) {
+                out.push(window);
+            }
+        }
+        out
+    }
+}
+
+/// The display the overlay draws on, in global coordinates.
+fn main_display() -> Rect {
+    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    (r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
+
+/// The app's `AXWindows` entry occupying `bounds`.
+unsafe fn ax_window_at(app: AXUIElementRef, bounds: Rect) -> Option<(AxElem, Rect)> {
+    child_refs(app, "AXWindows").into_iter().find_map(|w| {
+        let (x, y) = attr_pair(w.as_ref(), kAXPositionAttribute, kAXValueTypeCGPoint)?;
+        let (wd, ht) = attr_pair(w.as_ref(), kAXSizeAttribute, kAXValueTypeCGSize)?;
+        same_frame((x, y, wd, ht), bounds).then_some((w, (x, y, wd, ht)))
+    })
+}
+
+/// Walk each of one app's visible background windows. Runs on its own thread:
+/// apps answer AX in parallel, but one app answers one request at a time.
+unsafe fn walk_app_windows(pid: i32, windows: Vec<Covered>) -> Vec<Walk> {
+    let Some(app) = AxElem::from_create(AXUIElementCreateApplication(pid)) else {
+        return Vec::new();
+    };
+    AXUIElementSetMessagingTimeout(app.as_ref(), MESSAGING_TIMEOUT_SECS);
+    let app_name = attr_string(app.as_ref(), kAXTitleAttribute);
+    let (manual_ax_result, enhanced_ax_result) = enable_accessibility(app.as_ref());
+    if manual_ax_result == kAXErrorSuccess || enhanced_ax_result == kAXErrorSuccess {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    let start = Instant::now();
+    let deadline = start + std::time::Duration::from_millis(VISIBLE_DEADLINE_MS);
+    let mut walks = Vec::new();
+    for (sw, occluders) in windows {
+        let Some((win_el, frame)) = ax_window_at(app.as_ref(), sw.bounds) else {
+            continue;
+        };
+        let plan = WalkPlan {
+            depth_cap: VISIBLE_DEPTH,
+            max_elements: VISIBLE_MAX_ELEMENTS,
+            prefer_viewport_subset: true,
+            child_scan_cap: VISIBLE_CHILD_SCAN_CAP,
+            window: Some(frame),
+        };
+        let mut elements = Vec::new();
+        let mut max_depth = 0u32;
+        let mut deferred = 0usize;
+        let stop = walk_levels(
+            win_el.as_ref(),
+            &plan,
+            &mut elements,
+            &mut max_depth,
+            &mut deferred,
+            deadline,
+            &mut |_| true,
+        );
+        resolve_labels(&mut elements);
+        walks.push(Walk {
+            pid,
+            app_name: app_name.clone(),
+            window_elements: elements.len(),
+            elements,
+            max_depth,
+            elapsed_ms: start.elapsed().as_millis(),
+            truncated: stop == WalkStop::Truncated,
+            deferred,
+            manual_ax_result,
+            enhanced_ax_result,
+            window_number: sw.number,
+            window_frame: Some(frame),
+            occluders,
+        });
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    walks
+}
+
+/// Everything visible: the focused window in full, plus every other window the
+/// user can see.
+pub struct ScreenWalk {
+    /// The frontmost app's focused window and its menu bar — what phase 2
+    /// deepens.
+    pub front: Walk,
+    /// Every other visible window, front to back.
+    pub others: Vec<Walk>,
+    pub elapsed_ms: u128,
+}
+
+/// Phase 1 across the whole screen.
+///
+/// The focused window is walked exactly as before; each other app's visible
+/// windows are walked in parallel on threads of their own. The front walk is
+/// required. Background ones are best-effort: an app that does not answer in
+/// time is left out rather than holding the activation up.
+pub fn walk_screen() -> Result<ScreenWalk, String> {
+    let start = Instant::now();
+    let windows = on_screen_windows();
+    let front_pid = unsafe { frontmost_owner_pid() };
+    let display = main_display();
+
+    // Front-to-back order is per window; the walk is per app.
+    let mut per_app: Vec<(i32, Vec<Covered>)> = Vec::new();
+    for (w, occ) in background_windows(&windows, front_pid, display) {
+        match per_app.iter_mut().find(|(p, _)| *p == w.pid) {
+            Some((_, list)) => list.push((w, occ)),
+            None => per_app.push((w.pid, vec![(w, occ)])),
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = per_app.len();
+    for (rank, (pid, list)) in per_app.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((rank, unsafe { walk_app_windows(pid, list) }));
+        });
+    }
+    drop(tx);
+
+    let mut front = walk_visible()?;
+    // Pin the front walk to its window-server entry, and to whatever floats
+    // above it (a palette, another app's always-on-top window).
+    if let Some(frame) = front.window_frame {
+        if let Some(i) = windows
+            .iter()
+            .position(|w| w.pid == front.pid && same_frame(w.bounds, frame))
+        {
+            front.window_number = windows[i].number;
+            front.occluders = occluders_of(&windows, i);
+        }
+    }
+
+    let grace = std::time::Duration::from_millis(VISIBLE_DEADLINE_MS + OTHERS_GRACE_MS);
+    let mut ranked: Vec<(usize, Vec<Walk>)> = Vec::with_capacity(spawned);
+    while ranked.len() < spawned {
+        let left = grace.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(r) => ranked.push(r),
+            Err(_) => break,
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let others = ranked
+        .into_iter()
+        .flat_map(|(_, walks)| walks)
+        // The front walk may have resolved a different window than the one
+        // skipped above (AXFocusedWindow and stacking order can disagree).
+        .filter(|w| {
+            !(w.pid == front.pid
+                && matches!((w.window_frame, front.window_frame), (Some(a), Some(b)) if same_frame(a, b)))
+        })
+        .collect();
+
+    Ok(ScreenWalk {
+        front,
+        others,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+/// Before clicking at `p`: if the window there belongs to an app that is not
+/// frontmost, bring that app forward first.
+///
+/// Many apps take the first click on an inactive window as "activate me" and
+/// drop it, so a hint on a background window would otherwise need two clicks.
+/// The point was chosen because nothing covers it, so after activation the
+/// same window is still the one on top there. Returns whether it activated.
+pub fn activate_owner_at(p: (f64, f64)) -> bool {
+    let windows = on_screen_windows();
+    let Some(owner) = windows
+        .iter()
+        .find(|w| w.occludes() && contains_point(w.bounds, p))
+        .map(|w| w.pid)
+    else {
+        return false;
+    };
+    unsafe {
+        if frontmost_owner_pid() == Some(owner) {
+            return false;
+        }
+        let Some(app) = AxElem::from_create(AXUIElementCreateApplication(owner)) else {
+            return false;
+        };
+        let attr = CFString::new("AXFrontmost");
+        let yes = CFBoolean::true_value();
+        AXUIElementSetAttributeValue(app.as_ref(), attr.as_concrete_TypeRef(), yes.as_CFTypeRef())
+            == kAXErrorSuccess
+    }
 }
 
 /// Human-readable form of an `AXError` from `enable_manual_accessibility`.
@@ -1251,6 +1763,8 @@ mod tests {
             depth,
             parent,
             name_is_visible: false,
+            in_set: false,
+            focusable: false,
         }
     }
 
@@ -1260,9 +1774,18 @@ mod tests {
         let out = vec![
             kid("AXRow", None, None, 3, None),
             kid("AXCell", None, None, 4, Some(0)),
-            kid("AXStaticText", Some("replay.rs"), Some("AXValue"), 5, Some(1)),
+            kid(
+                "AXStaticText",
+                Some("replay.rs"),
+                Some("AXValue"),
+                5,
+                Some(1),
+            ),
         ];
-        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0).as_deref(), Some("replay.rs"));
+        assert_eq!(
+            borrowed_static_text(&out, &child_map(&out), 0).as_deref(),
+            Some("replay.rs")
+        );
     }
 
     #[test]
@@ -1284,16 +1807,34 @@ mod tests {
         // sitting immediately after it. Borrowing by array adjacency reads the
         // *next row's* text here — a file labelled with its neighbour's name.
         let out = vec![
-            kid("AXRow", None, None, 3, None),          // 0
-            kid("AXRow", None, None, 3, None),          // 1
-            kid("AXCell", None, None, 4, Some(0)),      // 2
-            kid("AXCell", None, None, 4, Some(1)),      // 3
-            kid("AXStaticText", Some("replay.rs"), Some("AXValue"), 5, Some(2)), // 4
-            kid("AXStaticText", Some("engine.rs"), Some("AXValue"), 5, Some(3)), // 5
+            kid("AXRow", None, None, 3, None),     // 0
+            kid("AXRow", None, None, 3, None),     // 1
+            kid("AXCell", None, None, 4, Some(0)), // 2
+            kid("AXCell", None, None, 4, Some(1)), // 3
+            kid(
+                "AXStaticText",
+                Some("replay.rs"),
+                Some("AXValue"),
+                5,
+                Some(2),
+            ), // 4
+            kid(
+                "AXStaticText",
+                Some("engine.rs"),
+                Some("AXValue"),
+                5,
+                Some(3),
+            ), // 5
         ];
         let kids = child_map(&out);
-        assert_eq!(borrowed_static_text(&out, &kids, 0).as_deref(), Some("replay.rs"));
-        assert_eq!(borrowed_static_text(&out, &kids, 1).as_deref(), Some("engine.rs"));
+        assert_eq!(
+            borrowed_static_text(&out, &kids, 0).as_deref(),
+            Some("replay.rs")
+        );
+        assert_eq!(
+            borrowed_static_text(&out, &kids, 1).as_deref(),
+            Some("engine.rs")
+        );
     }
 
     #[test]
@@ -1301,12 +1842,15 @@ mod tests {
         // Level order puts a deep text at a lower index than a shallow one, so
         // "first" has to mean first in the tree, not first in the array.
         let out = vec![
-            kid("AXRow", None, None, 0, None),                                   // 0
-            kid("AXGroup", None, None, 1, Some(0)),                              // 1
-            kid("AXStaticText", Some("second"), Some("AXValue"), 1, Some(0)),    // 2
-            kid("AXStaticText", Some("first"), Some("AXValue"), 2, Some(1)),     // 3
+            kid("AXRow", None, None, 0, None),      // 0
+            kid("AXGroup", None, None, 1, Some(0)), // 1
+            kid("AXStaticText", Some("second"), Some("AXValue"), 1, Some(0)), // 2
+            kid("AXStaticText", Some("first"), Some("AXValue"), 2, Some(1)), // 3
         ];
-        assert_eq!(borrowed_static_text(&out, &child_map(&out), 0).as_deref(), Some("first"));
+        assert_eq!(
+            borrowed_static_text(&out, &child_map(&out), 0).as_deref(),
+            Some("first")
+        );
     }
 
     #[test]
@@ -1318,7 +1862,13 @@ mod tests {
             out.push(kid("AXGroup", None, None, d, Some(out.len() - 1)));
         }
         let last = out.len() - 1;
-        out.push(kid("AXStaticText", Some("too deep"), Some("AXValue"), MAX_DEPTH_BELOW + 2, Some(last)));
+        out.push(kid(
+            "AXStaticText",
+            Some("too deep"),
+            Some("AXValue"),
+            MAX_DEPTH_BELOW + 2,
+            Some(last),
+        ));
         assert_eq!(borrowed_static_text(&out, &child_map(&out), 0), None);
     }
 
@@ -1337,6 +1887,8 @@ mod tests {
             depth: 1,
             parent: None,
             name_is_visible: false,
+            in_set: false,
+            focusable: false,
         }
     }
 
@@ -1388,6 +1940,8 @@ mod tests {
             depth: 1,
             parent: None,
             name_is_visible: false,
+            in_set: false,
+            focusable: false,
         }
     }
 
@@ -1398,13 +1952,19 @@ mod tests {
         // leaves the icon with no badge and no way to see it exists. Its
         // neighbours escaped only because their names carry a keybinding and
         // are long enough to fail the width test by accident.
-        assert!(!decide_name_visible(&boxed("AXButton", "Manage", 48.0, 48.0), false));
+        assert!(!decide_name_visible(
+            &boxed("AXButton", "Manage", 48.0, 48.0),
+            false
+        ));
     }
 
     #[test]
     fn a_wide_flat_button_still_reads_as_printing_its_label() {
         // The other shape: much wider than tall is a control with a word in it.
-        assert!(decide_name_visible(&boxed("AXButton", "Save", 80.0, 24.0), false));
+        assert!(decide_name_visible(
+            &boxed("AXButton", "Save", 80.0, 24.0),
+            false
+        ));
     }
 
     #[test]
@@ -1459,8 +2019,177 @@ mod tests {
 mod batch_tests {
     use super::*;
 
+    fn win(pid: i32, number: u32, layer: i32, bounds: Rect) -> ScreenWindow {
+        ScreenWindow {
+            pid,
+            number,
+            layer,
+            alpha: 1.0,
+            bounds,
+        }
+    }
+
+    const DISPLAY: Rect = (0.0, 0.0, 1440.0, 900.0);
+
+    #[test]
+    fn the_front_apps_top_window_is_left_to_the_focused_walk() {
+        let ws = [
+            win(1, 10, 0, (0.0, 0.0, 800.0, 600.0)),
+            win(2, 20, 0, (600.0, 0.0, 800.0, 600.0)),
+        ];
+        let bg = background_windows(&ws, Some(1), DISPLAY);
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0].0.number, 20);
+        assert_eq!(bg[0].1, vec![(0.0, 0.0, 800.0, 600.0)]);
+    }
+
+    #[test]
+    fn a_second_window_of_the_front_app_is_still_walked() {
+        let ws = [
+            win(1, 10, 0, (0.0, 0.0, 700.0, 600.0)),
+            win(1, 11, 0, (720.0, 0.0, 700.0, 600.0)),
+        ];
+        let bg = background_windows(&ws, Some(1), DISPLAY);
+        assert_eq!(
+            bg.iter().map(|(w, _)| w.number).collect::<Vec<_>>(),
+            vec![11]
+        );
+    }
+
+    #[test]
+    fn a_window_completely_behind_another_is_not_walked() {
+        let ws = [
+            win(1, 10, 0, (0.0, 0.0, 1000.0, 800.0)),
+            win(2, 20, 0, (100.0, 100.0, 300.0, 300.0)),
+        ];
+        assert!(background_windows(&ws, Some(1), DISPLAY).is_empty());
+    }
+
+    #[test]
+    fn chrome_and_slivers_are_not_walked() {
+        let ws = [
+            win(1, 10, 0, (0.0, 0.0, 400.0, 400.0)),
+            win(3, 30, 25, (0.0, 0.0, 1440.0, 24.0)), // menu bar
+            win(4, 40, 0, (900.0, 500.0, 1.0, 1.0)),  // helper window
+            win(5, 50, 0, (2000.0, 0.0, 800.0, 600.0)), // another display
+        ];
+        assert!(background_windows(&ws, Some(1), DISPLAY).is_empty());
+    }
+
+    #[test]
+    fn a_floating_panel_occludes_but_the_menu_bar_does_not() {
+        let ws = [
+            win(3, 30, 25, (0.0, 0.0, 1440.0, 24.0)),
+            win(6, 60, 3, (500.0, 300.0, 200.0, 200.0)),
+            win(2, 20, 0, (0.0, 0.0, 1000.0, 800.0)),
+        ];
+        assert_eq!(occluders_of(&ws, 2), vec![(500.0, 300.0, 200.0, 200.0)]);
+    }
+
+    #[test]
+    fn the_docks_full_screen_window_is_an_overlay_host_not_a_cover() {
+        // The Dock keeps an invisible layer-20 window over the whole display.
+        // Counted as an occluder it hid every window, so no hints appeared.
+        let dock = win(7, 70, 20, DISPLAY);
+        assert!(dock.is_overlay_host(DISPLAY));
+        assert!(!win(1, 10, 0, DISPLAY).is_overlay_host(DISPLAY)); // a full-screen app
+        assert!(!win(6, 60, 3, (500.0, 300.0, 200.0, 200.0)).is_overlay_host(DISPLAY));
+    }
+
+    #[test]
+    fn only_window_elements_can_be_occluded() {
+        let at = |role: &str| AxElement {
+            role: role.into(),
+            name: Some("x".into()),
+            name_source: None,
+            name_is_visible: false,
+            frame: Some((10.0, 0.0, 30.0, 20.0)),
+            depth: 0,
+            parent: None,
+            in_set: false,
+            focusable: false,
+        };
+        let (button, menu) = (at("AXButton"), at("AXMenuBarItem"));
+        let walk = Walk {
+            pid: 1,
+            app_name: None,
+            elements: vec![button, menu],
+            max_depth: 1,
+            elapsed_ms: 0,
+            truncated: false,
+            deferred: 0,
+            window_elements: 1,
+            manual_ax_result: 0,
+            enhanced_ax_result: 0,
+            window_number: 0,
+            window_frame: None,
+            occluders: vec![(0.0, 0.0, 100.0, 100.0)],
+        };
+        assert!(walk.is_occluded(0));
+        assert!(!walk.is_occluded(1));
+    }
+
+    #[test]
+    fn frames_match_within_rounding() {
+        assert!(same_frame(
+            (0.0, 25.0, 800.0, 600.0),
+            (1.0, 24.0, 800.0, 601.0)
+        ));
+        assert!(!same_frame(
+            (0.0, 25.0, 800.0, 600.0),
+            (0.0, 25.0, 820.0, 600.0)
+        ));
+    }
+
     fn attrs() -> RawAttrs {
         RawAttrs::default()
+    }
+
+    fn node(role: &str, name: Option<&str>, depth: u32, parent: Option<usize>) -> AxElement {
+        AxElement {
+            role: role.into(),
+            name: name.map(str::to_string),
+            name_source: None,
+            name_is_visible: false,
+            frame: None,
+            depth,
+            parent,
+            in_set: false,
+            focusable: false,
+        }
+    }
+
+    /// VS Code's terminal tabs, as Chromium reports them: a focusable list,
+    /// a frameless wrapper, then the rows.
+    fn terminal_tabs(list_focusable: bool) -> Vec<AxElement> {
+        let mut list = node("AXList", Some("Terminal tabs"), 0, None);
+        list.focusable = list_focusable;
+        let wrapper = node("AXGroup", None, 1, Some(0));
+        let mut row = node("AXGroup", Some("Terminal 1 45"), 2, Some(1));
+        row.in_set = true;
+        vec![list, wrapper, row]
+    }
+
+    #[test]
+    fn a_row_of_a_focusable_list_is_interactive() {
+        let tree = terminal_tabs(true);
+        assert!(is_interactive_list_row(&tree, 2));
+        assert!(
+            !is_interactive_list_row(&tree, 1),
+            "the wrapper is not a row"
+        );
+    }
+
+    #[test]
+    fn an_item_of_a_plain_bulleted_list_is_not() {
+        assert!(!is_interactive_list_row(&terminal_tabs(false), 2));
+    }
+
+    #[test]
+    fn a_set_item_with_no_list_above_it_is_not() {
+        let mut lone = node("AXGroup", Some("x"), 0, None);
+        lone.in_set = true;
+        assert!(!is_interactive_list_row(&[lone], 0));
     }
 
     #[test]
@@ -1477,14 +2206,29 @@ mod batch_tests {
 
     #[test]
     fn name_falls_through_to_each_lower_attribute_in_turn() {
-        let a = RawAttrs { description: Some("Archive".into()), ..attrs() };
-        assert_eq!(a.name(), (Some("Archive".to_string()), Some("AXDescription")));
+        let a = RawAttrs {
+            description: Some("Archive".into()),
+            ..attrs()
+        };
+        assert_eq!(
+            a.name(),
+            (Some("Archive".to_string()), Some("AXDescription"))
+        );
 
-        let a = RawAttrs { value: Some("replay.rs".into()), ..attrs() };
+        let a = RawAttrs {
+            value: Some("replay.rs".into()),
+            ..attrs()
+        };
         assert_eq!(a.name(), (Some("replay.rs".to_string()), Some("AXValue")));
 
-        let a = RawAttrs { help: Some("Reload this page".into()), ..attrs() };
-        assert_eq!(a.name(), (Some("Reload this page".to_string()), Some("AXHelp")));
+        let a = RawAttrs {
+            help: Some("Reload this page".into()),
+            ..attrs()
+        };
+        assert_eq!(
+            a.name(),
+            (Some("Reload this page".to_string()), Some("AXHelp"))
+        );
     }
 
     #[test]
@@ -1496,24 +2240,38 @@ mod batch_tests {
             description: Some("Archive".into()),
             ..attrs()
         };
-        assert_eq!(a.name(), (Some("Archive".to_string()), Some("AXDescription")));
+        assert_eq!(
+            a.name(),
+            (Some("Archive".to_string()), Some("AXDescription"))
+        );
     }
 
     #[test]
     fn a_name_keeps_its_meaning_but_loses_surrounding_whitespace() {
-        let a = RawAttrs { title: Some("  Send  ".into()), ..attrs() };
+        let a = RawAttrs {
+            title: Some("  Send  ".into()),
+            ..attrs()
+        };
         assert_eq!(a.name(), (Some("Send".to_string()), Some("AXTitle")));
     }
 
     #[test]
     fn an_element_with_no_usable_attribute_has_no_name() {
-        let a = RawAttrs { title: Some(" ".into()), value: Some("".into()), ..attrs() };
+        let a = RawAttrs {
+            title: Some(" ".into()),
+            value: Some("".into()),
+            ..attrs()
+        };
         assert_eq!(a.name(), (None, None));
     }
 
     #[test]
     fn position_and_size_combine_into_a_frame() {
-        let a = RawAttrs { position: Some((10.0, 20.0)), size: Some((100.0, 30.0)), ..attrs() };
+        let a = RawAttrs {
+            position: Some((10.0, 20.0)),
+            size: Some((100.0, 30.0)),
+            ..attrs()
+        };
         assert_eq!(a.frame(), Some((10.0, 20.0, 100.0, 30.0)));
     }
 
@@ -1521,16 +2279,25 @@ mod batch_tests {
     fn a_half_reported_geometry_yields_no_frame() {
         // Containers routinely publish one and not the other; a frame built
         // from half the truth would prune the wrong subtrees.
-        let a = RawAttrs { position: Some((10.0, 20.0)), ..attrs() };
+        let a = RawAttrs {
+            position: Some((10.0, 20.0)),
+            ..attrs()
+        };
         assert_eq!(a.frame(), None);
-        let a = RawAttrs { size: Some((100.0, 30.0)), ..attrs() };
+        let a = RawAttrs {
+            size: Some((100.0, 30.0)),
+            ..attrs()
+        };
         assert_eq!(a.frame(), None);
     }
 
     #[test]
     fn a_missing_role_reads_as_no_role() {
         assert_eq!(attrs().role(), "<no role>");
-        let a = RawAttrs { role: Some("AXButton".into()), ..attrs() };
+        let a = RawAttrs {
+            role: Some("AXButton".into()),
+            ..attrs()
+        };
         assert_eq!(a.role(), "AXButton");
     }
 }

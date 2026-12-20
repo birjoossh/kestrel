@@ -69,7 +69,6 @@ impl Drop for Event {
 }
 
 /// Move the pointer to `(x, y)` in global (top-left origin) screen coordinates.
-#[allow(dead_code)] // used once the overlay (task 4) drives dispatch
 pub fn move_to(x: f64, y: f64) -> Result<(), String> {
     let p = CgPoint { x, y };
     let e = Event::new(K_CG_EVENT_MOUSE_MOVED, p).ok_or("CGEventCreateMouseEvent returned null")?;

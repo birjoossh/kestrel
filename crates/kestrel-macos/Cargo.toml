@@ -19,10 +19,13 @@ accessibility-sys = "0.2"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSArray", "NSEnumerator"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSArray", "NSEnumerator", "NSAttributedString", "NSRange"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 objc2-app-kit = { version = "0.3", features = [
     "objc2-quartz-core",
+    "block2",
+    "NSAppearance",
     "NSApplication",
     "NSResponder",
     "NSWindow",
@@ -38,4 +41,5 @@ objc2-app-kit = { version = "0.3", features = [
     "NSTextFieldCell",
     "NSVisualEffectView",
     "NSActionCell",
+    "NSAttributedString",
 ] }

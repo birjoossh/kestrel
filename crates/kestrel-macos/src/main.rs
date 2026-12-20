@@ -14,6 +14,8 @@
 #[cfg(target_os = "macos")]
 mod ax;
 #[cfg(target_os = "macos")]
+mod cheatsheet;
+#[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
 mod dispatch;
@@ -46,8 +48,18 @@ fn macos_main() {
             probe::run(delay);
         }
         Some("dump") => {
-            let delay = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
-            probe::dump(delay);
+            let delay = args
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3);
+            let deep = args.iter().any(|a| a == "--deep");
+            let pid = args
+                .iter()
+                .position(|a| a == "--pid")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok());
+            probe::dump(delay, deep, pid);
         }
         Some("run") => {
             if let Err(e) = hotkey::run() {
@@ -70,7 +82,10 @@ fn macos_main() {
 /// point. A manual harness for task 6 until the overlay (task 4) drives it.
 #[cfg(target_os = "macos")]
 fn cmd_click(rest: &[String]) {
-    let (x, y) = match (rest.first().and_then(|s| s.parse().ok()), rest.get(1).and_then(|s| s.parse().ok())) {
+    let (x, y) = match (
+        rest.first().and_then(|s| s.parse().ok()),
+        rest.get(1).and_then(|s| s.parse().ok()),
+    ) {
         (Some(x), Some(y)) => (x, y),
         _ => {
             eprintln!("usage: kestrel-macos click <x> <y>");
